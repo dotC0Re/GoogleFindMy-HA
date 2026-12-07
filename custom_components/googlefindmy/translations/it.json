@@ -484,6 +484,20 @@
         }
       }
     },
+    "recover_beacon_clock": {
+      "name": "Recover Beacon Clock",
+      "description": "Finds the clock of a tracker that is heard over Bluetooth but never matched, for example after a battery change set its clock back. Compares the advertisements that matched no device with this tracker's key and remembers the clock on a match, so that local Bluetooth attribution works again. It sends nothing, runs only when called and loads the CPU for up to 5 minutes; administrators only.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "Select a Google Find My device (or pass a canonical ID via Developer Tools)."
+        },
+        "listen_seconds": {
+          "name": "Listen first (optional)",
+          "description": "Seconds to wait before the search, 0 to 600, so that advertisements heard meanwhile count as targets. Use it shortly after a start, when little has been heard yet."
+        }
+      }
+    },
     "trigger_device_refresh": {
       "name": "Avvia aggiornamento dispositivi",
       "description": "Richiede un aggiornamento immediato dei dati per l'account Google del pulsante Google Find My selezionato.",
@@ -1030,6 +1044,9 @@
     },
     "beacon_diagnostic_busy": {
       "message": "Another beacon diagnostic is running. Try again when it has finished."
+    },
+    "beacon_clock_recovery_busy": {
+      "message": "Another beacon clock search is running. Try again when it has finished."
     },
     "poll_interval_not_whole_minutes": {
       "message": "L’intervallo di polling della posizione deve essere un numero intero di minuti; {value} non lo è."

@@ -119,6 +119,20 @@ This is consistent with the general principle that the EIK remains within the ow
 
 **Measured (operational detail):** Backend results may include a time value aligned to the **last multiple of 1024 seconds since setup** (rounded down). (Böttger et al., 2025). ([Pet Symposium][1])
 
+### S3.3.1 The clock after a power loss, and recovering it (Specified; recovery implemented, not yet measured on a tracker)
+
+**Specified:** the counter is the tracker's own clock, and the specification gives it no way to be set from outside; "Read beacon parameters" only reads it. For a power loss it says: "It is recommend that the Provider writes its current clock value to nonvolatile memory at least once per day, and that at boot time the Provider checks the NVM to see if there's a value present from which to initialize", and it puts the consequence on the other side: "Resolvers of the ephemeral identifier would implement resolution over a time window sufficient to allow for both reasonable clock drift and this type of power loss recovery." (Find Hub Network Accessory Specification, "Recovery from power loss"). ([Google for Developers][2])
+
+**Inferred, not stated in the specification:** a tracker that lost power keeps the shifted clock for good. A conforming one resumes at the last value it saved, so its counter is behind by the time without power plus up to a day; one that saved nothing restarts at 0. Both lie between 0 and the time since provisioning.
+
+**Resolver consequence:** the relative windows reach about 85 minutes around `now - pair_date` (`_compute_relative_windows`), and a learned offset of more than five rotations is discarded as implausible. A tracker whose clock went back further than that is heard and never matched, and since a lock only comes from a first match, nothing in the regular path recovers it.
+
+**Recovery (`eid_clock_recovery.py`, action `googlefindmy.recover_beacon_clock`):** the resolver keeps the EIDs that matched no device, in memory only (at most 512, at most 45 minutes old). The action compares them with the EIDs of one tracker's EIK for every rotation boundary from one day past `now - pair_date` down to 0, nearest first, in every variant the resolver knows. A match gives the *clock anchor*: the wall-clock second at which the tracker's counter was 0. It is stored per device (`googlefindmy_eid_clock_anchors`) and serves as one more time basis, `clock_anchor`, beside `pair_date` and `secrets_creation_date`, with the same window around it. From the next advertisement on the tracker resolves through the regular path, which creates its lock; the anchor outlives the lock and a restart. It is dropped when the device's identity key or pairing date changes and when the device leaves the registry, and a later search that finds another counter replaces it.
+
+The action sends nothing, neither to the tracker nor to Google, and runs only when called (administrators only). Its response carries `result` (`match`, `no_match`, `no_targets`, `time_budget_exhausted`, `no_pair_date`), `targets`, `counters_checked`, `searched_from`, `searched_to`, `variants`, `duration_s`, `expected_basis` and `expected_counter`; a match adds `variant`, `reversed`, `counter`, `offset_seconds`, `offset_rotations`, `offset_days`, `direction` (`behind`, `ahead`, `as_expected`), `sighting_age_s`, `anchor_stored` and `resolvable_now`. `no_targets` means nothing unmatched was heard in the last 45 minutes; `listen_seconds` waits first. It never carries an EID or key material. A match on another device's advertisement would need a 160-bit collision, so the targets need no filter by sender.
+
+**Limits:** only the EIK series is searched, not the component series of S3.4.1. Which clock a given tracker model keeps across a battery change is not measured here.
+
 ### S3.4 EID derivation (Measured; Table-10 PRF pattern)
 
 **Measured algorithm (core idea):**

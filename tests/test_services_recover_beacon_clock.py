@@ -1,0 +1,288 @@
+# tests/test_services_recover_beacon_clock.py
+"""Contract tests for the ``recover_beacon_clock`` action."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import voluptuous as vol
+from homeassistant.core import ServiceCall, SupportsResponse
+from homeassistant.exceptions import ServiceValidationError
+
+from custom_components.googlefindmy import const, services
+from custom_components.googlefindmy.eid_resolver import (
+    CLOCK_RECOVERY_BUSY,
+    CLOCK_RECOVERY_MAX_LISTEN_S,
+    CLOCK_RECOVERY_NO_EIK,
+)
+from tests.helpers.config_entries_stub import make_config_entry
+from tests.helpers.service_doubles import FakeServiceRegistry
+
+EIK = bytes(range(32))
+DEVICE_ID = "device-1"
+REPORT = {"result": "match", "targets": 3, "offset_seconds": -265216}
+
+
+class _Resolver:
+    """Resolver double: records what the handler hands over."""
+
+    def __init__(self) -> None:
+        self.report: dict[str, Any] = dict(REPORT)
+        self.normalize_error: Exception | None = None
+        self.normalized: list[Any] | None = None
+        self.normalize_calls: list[tuple[list[Any], Any]] = []
+        self.recover_calls: list[tuple[Any, float]] = []
+
+    async def _normalize_identities(self, items: list[Any], *, cache: Any) -> list[Any]:
+        self.normalize_calls.append((items, cache))
+        if self.normalize_error is not None:
+            raise self.normalize_error
+        if self.normalized is not None:
+            return self.normalized
+        return [SimpleNamespace(registry_id="reg-1", identity_key=EIK)]
+
+    async def async_recover_beacon_clock(
+        self, identity: Any, *, listen_seconds: float = 0
+    ) -> dict[str, Any]:
+        self.recover_calls.append((identity, listen_seconds))
+        return self.report
+
+
+class _Harness:
+    """Registers the services against doubles and exposes the recovery handler."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.registered: dict[str, tuple[Any, Any, Any]] = {}
+        self.resolver = _Resolver()
+        self.cache = object()
+        self.identities = [
+            SimpleNamespace(canonical_id="account:other", identity_key=None),
+            SimpleNamespace(canonical_id=f"account:{DEVICE_ID}", identity_key=None),
+        ]
+
+        def _register_admin(
+            _hass: Any,
+            _domain: str,
+            service: str,
+            func: Any,
+            schema: Any = None,
+            supports_response: Any = SupportsResponse.NONE,
+            **_kwargs: Any,
+        ) -> None:
+            self.registered[service] = (func, schema, supports_response)
+
+        monkeypatch.setattr(services, "async_register_admin_service", _register_admin)
+
+        self.coordinator = SimpleNamespace(
+            get_device_display_name=lambda _id: "x",
+            get_active_device_identities=lambda: list(self.identities),
+            cache=self.cache,
+        )
+        entry = make_config_entry(
+            entry_id="entry-1",
+            runtime_data=SimpleNamespace(coordinator=self.coordinator),
+        )
+        manager = SimpleNamespace(
+            async_entries=lambda _domain=None: [entry],
+            async_get_entry=lambda _id: entry,
+        )
+        self.hass = SimpleNamespace(
+            data={
+                const.DOMAIN: {
+                    "entries": {"entry-1": entry.runtime_data},
+                    const.DATA_EID_RESOLVER: self.resolver,
+                }
+            },
+            services=FakeServiceRegistry(),
+            config_entries=manager,
+            config=SimpleNamespace(components=set()),
+        )
+        self.ctx = {
+            "domain": const.DOMAIN,
+            "resolve_canonical": lambda _hass, device_id: (device_id, device_id),
+            "is_active_entry": lambda _entry: True,
+            "primary_active_entry": lambda entries: entries[0] if entries else None,
+            "opt": lambda _entry, _key, default: default,
+            "default_map_view_token_expiration": False,
+            "opt_map_view_token_expiration_key": const.OPT_MAP_VIEW_TOKEN_EXPIRATION,
+            "redact_url_token": lambda url: url,
+            "soft_migrate_entry": lambda *_args: None,
+        }
+
+    async def register(self) -> None:
+        await services.async_register_services(self.hass, self.ctx)
+
+    @property
+    def handler(self) -> Any:
+        return self.registered[services.SERVICE_RECOVER_BEACON_CLOCK][0]
+
+    def call(self, **data: Any) -> ServiceCall:
+        schema = self.registered[services.SERVICE_RECOVER_BEACON_CLOCK][1]
+        return ServiceCall(data=schema({"device_id": DEVICE_ID, **data}))
+
+
+@pytest.fixture
+def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
+    return _Harness(monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_registered_through_the_admin_helper_with_a_required_response(
+    harness: _Harness,
+) -> None:
+    await harness.register()
+    _func, _schema, support = harness.registered[services.SERVICE_RECOVER_BEACON_CLOCK]
+    assert support is SupportsResponse.ONLY
+
+
+@pytest.mark.asyncio
+async def test_returns_the_resolver_report_for_the_selected_device(
+    harness: _Harness,
+) -> None:
+    """The handler passes the device's normalized identity and returns the report."""
+    await harness.register()
+
+    result = await harness.handler(harness.call())
+
+    assert result == REPORT
+    # The identity of the selected device, not the first one of the account.
+    assert harness.resolver.normalize_calls == [
+        ([harness.identities[1]], harness.cache)
+    ]
+    identity, listen_seconds = harness.resolver.recover_calls[0]
+    assert identity.identity_key == EIK
+    assert listen_seconds == 0
+
+
+@pytest.mark.asyncio
+async def test_needs_no_bluetooth_integration(harness: _Harness) -> None:
+    """The search reads what was heard; it opens no connection of its own."""
+    await harness.register()
+    assert "bluetooth" not in harness.hass.config.components
+
+    assert await harness.handler(harness.call()) == REPORT
+
+
+@pytest.mark.parametrize("result", ["no_targets", "no_match", "no_pair_date"])
+@pytest.mark.asyncio
+async def test_outcomes_without_a_match_are_a_report_not_an_error(
+    harness: _Harness, result: str
+) -> None:
+    """The caller of a live test has to see why nothing was found."""
+    await harness.register()
+    harness.resolver.report = {"result": result, "targets": 0}
+
+    assert await harness.handler(harness.call()) == {"result": result, "targets": 0}
+
+
+@pytest.mark.asyncio
+async def test_listen_seconds_is_passed_as_whole_seconds(harness: _Harness) -> None:
+    await harness.register()
+
+    await harness.handler(harness.call(listen_seconds="120.7"))
+
+    assert harness.resolver.recover_calls[0][1] == 120
+    assert isinstance(harness.resolver.recover_calls[0][1], int)
+
+
+@pytest.mark.parametrize("listen_seconds", [-1, CLOCK_RECOVERY_MAX_LISTEN_S + 1])
+@pytest.mark.asyncio
+async def test_listen_seconds_range_is_enforced(
+    harness: _Harness, listen_seconds: int
+) -> None:
+    await harness.register()
+
+    with pytest.raises(vol.Invalid):
+        harness.call(listen_seconds=listen_seconds)
+
+
+@pytest.mark.asyncio
+async def test_unknown_fields_are_rejected(harness: _Harness) -> None:
+    await harness.register()
+
+    with pytest.raises(vol.Invalid):
+        harness.call(search_eid="00" * 20)
+
+
+@pytest.mark.asyncio
+async def test_busy_resolver_is_a_translated_error(harness: _Harness) -> None:
+    await harness.register()
+    harness.resolver.report = {"result": CLOCK_RECOVERY_BUSY}
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_clock_recovery_busy"
+    assert info.value.translation_domain == const.DOMAIN
+
+
+@pytest.mark.asyncio
+async def test_missing_identity_key_is_a_translated_error(harness: _Harness) -> None:
+    await harness.register()
+    harness.resolver.report = {"result": CLOCK_RECOVERY_NO_EIK}
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_keys_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_device_without_an_identity_record_is_a_translated_error(
+    harness: _Harness,
+) -> None:
+    await harness.register()
+    harness.identities = [harness.identities[0]]
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_keys_unavailable"
+    assert harness.resolver.recover_calls == []
+
+
+@pytest.mark.asyncio
+async def test_identity_that_does_not_normalize_is_a_translated_error(
+    harness: _Harness,
+) -> None:
+    await harness.register()
+    harness.resolver.normalized = []
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_keys_unavailable"
+    assert harness.resolver.recover_calls == []
+
+
+@pytest.mark.asyncio
+async def test_missing_resolver_is_a_translated_error(harness: _Harness) -> None:
+    await harness.register()
+    del harness.hass.data[const.DOMAIN][const.DATA_EID_RESOLVER]
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_keys_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_key_path_failure_leaks_nothing(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Whatever the key path raises stays out of the error and the log."""
+    await harness.register()
+    harness.resolver.normalize_error = RuntimeError("secret-detail-0123456789")
+    caplog.set_level("DEBUG")
+
+    with pytest.raises(ServiceValidationError) as info:
+        await harness.handler(harness.call())
+
+    assert info.value.translation_key == "beacon_keys_unavailable"
+    assert info.value.__cause__ is None
+    assert "secret-detail" not in str(info.value)
+    assert "secret-detail" not in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert harness.resolver.recover_calls == []

@@ -77,7 +77,12 @@ from .coordinator.helpers.registry import (
     read_device_ownership,
     resolve_device_by_identifiers,
 )
-from .eid_resolver import _normalize_encrypted_blob
+from .eid_resolver import (
+    CLOCK_RECOVERY_BUSY,
+    CLOCK_RECOVERY_MAX_LISTEN_S,
+    CLOCK_RECOVERY_NO_EIK,
+    _normalize_encrypted_blob,
+)
 from .map_view import _is_map_view_enabled_for_entry
 
 _LOGGER = logging.getLogger(__name__)
@@ -114,6 +119,7 @@ def _service_validation_error(
 
 SERVICE_REBUILD_DEVICE_REGISTRY: str = "rebuild_device_registry"
 SERVICE_READ_BEACON_STATE: str = "read_beacon_state"
+SERVICE_RECOVER_BEACON_CLOCK: str = "recover_beacon_clock"
 
 _BLE_ADDRESS_PATTERN = re.compile(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")
 _EID_HEX_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -137,6 +143,20 @@ _READ_BEACON_STATE_SCHEMA = vol.Schema(
         vol.Optional("derivation_windows", default=0): vol.All(
             vol.Coerce(float),
             vol.Range(min=0, max=DERIVATION_WINDOWS_MAX),
+            vol.Coerce(int),
+        ),
+    }
+)
+
+# Time limit for obtaining the identity key before a beacon clock search;
+# the same default ``read_beacon_state`` uses for its key lookup.
+_CLOCK_RECOVERY_KEY_TIMEOUT_S = 45.0
+_RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
+    {
+        vol.Required("device_id"): str,
+        vol.Optional("listen_seconds", default=0): vol.All(
+            vol.Coerce(float),
+            vol.Range(min=0, max=CLOCK_RECOVERY_MAX_LISTEN_S),
             vol.Coerce(int),
         ),
     }
@@ -878,6 +898,19 @@ async def _async_authorize_device_call(
         raise Unauthorized(context=call.context, permission=POLICY_CONTROL)
 
 
+def _active_device_identity(coordinator: Any, canonical_id: str) -> Any | None:
+    """Return the coordinator's identity record of one device, or ``None``.
+
+    Compared by the last segment of the canonical id, because a caller may
+    hold the id with or without its account prefix.
+    """
+    wanted = canonical_id.rsplit(":", 1)[-1]
+    for item in coordinator.get_active_device_identities():
+        if str(item.canonical_id).rsplit(":", 1)[-1] == wanted:
+            return item
+    return None
+
+
 def _decrypt_account_key(owner_key: bytes, blob: bytes) -> bytes:
     """Decrypt an account key; the crypto import and the work stay off the loop."""
     from .KeyBackup.cloud_key_decryptor import decrypt_account_key  # noqa: PLC0415
@@ -901,15 +934,7 @@ async def _async_beacon_keys(
     resolver = hass.data.get(DOMAIN, {}).get(DATA_EID_RESOLVER)
     if coordinator is None or resolver is None:
         raise unavailable
-    identity = next(
-        (
-            item
-            for item in coordinator.get_active_device_identities()
-            if str(item.canonical_id).rsplit(":", 1)[-1]
-            == canonical_id.rsplit(":", 1)[-1]
-        ),
-        None,
-    )
+    identity = _active_device_identity(coordinator, canonical_id)
     if identity is None:
         raise unavailable
 
@@ -1882,6 +1907,57 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
                 derivation_windows=call.data["derivation_windows"],
             )
 
+    async def async_recover_beacon_clock_service(call: ServiceCall) -> dict[str, Any]:
+        """Search a tracker's beacon clock among the unmatched advertisements.
+
+        The work and the report are the resolver's
+        (``GoogleFindMyEIDResolver.async_recover_beacon_clock``); this handler
+        resolves the device, obtains its identity key through the resolver's
+        own key path and turns the two outcomes that carry no report into
+        translated errors. Nothing is sent to the tracker or to Google.
+        """
+        await _async_authorize_device_call(hass, call, call.data.get("device_id"), ctx)
+        runtime, canonical_id = await _resolve_runtime_for_device_id(
+            str(call.data["device_id"])
+        )
+        unavailable = _service_validation_error(
+            "No key material is available for this device.",
+            translation_key="beacon_keys_unavailable",
+        )
+        coordinator = getattr(runtime, "coordinator", None)
+        resolver = hass.data.get(DOMAIN, {}).get(DATA_EID_RESOLVER)
+        if coordinator is None or resolver is None:
+            raise unavailable
+        identity = _active_device_identity(coordinator, canonical_id)
+        if identity is None:
+            raise unavailable
+        # Whatever the crypto or network layer raises stays out of the
+        # response and the log; only its class is recorded.
+        try:
+            async with asyncio.timeout(_CLOCK_RECOVERY_KEY_TIMEOUT_S):
+                normalized = await resolver._normalize_identities(
+                    [identity], cache=getattr(coordinator, "cache", None)
+                )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("EIK not usable: %s", type(err).__name__)
+            raise unavailable from None
+        if not normalized:
+            raise unavailable
+
+        report: dict[str, Any] = await resolver.async_recover_beacon_clock(
+            normalized[0], listen_seconds=call.data["listen_seconds"]
+        )
+        outcome = report.get("result")
+        if outcome == CLOCK_RECOVERY_NO_EIK:
+            raise unavailable
+        if outcome == CLOCK_RECOVERY_BUSY:
+            raise _service_validation_error(
+                "Another beacon clock search is running. "
+                "Try again when it has finished.",
+                translation_key="beacon_clock_recovery_busy",
+            )
+        return report
+
     # ---- Actual service registrations (global; visible even without entries) ----
     # NOTE: Field validation lives in the handlers; services.yaml only
     # describes the fields for the UI. The maintenance actions pass
@@ -1922,5 +1998,13 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         SERVICE_READ_BEACON_STATE,
         async_read_beacon_state_service,
         _READ_BEACON_STATE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_RECOVER_BEACON_CLOCK,
+        async_recover_beacon_clock_service,
+        _RECOVER_BEACON_CLOCK_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )

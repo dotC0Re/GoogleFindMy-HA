@@ -245,6 +245,38 @@ read_beacon_state:
           max: 256
           mode: box
 
+recover_beacon_clock:
+  name: Recover Beacon Clock
+  description: >-
+    Finds the clock of a tracker that is heard over Bluetooth but never matched, for
+    example after a battery change set its clock back. Compares the advertisements that
+    matched no device with this tracker's key and remembers the clock on a match, so
+    that local Bluetooth attribution works again. It sends nothing, neither to the
+    tracker nor to Google, and it runs only when you call it. Administrators only.
+    The search loads the CPU for up to 5 minutes.
+  fields:
+    device_id:
+      name: Device
+      description: "Select a Google Find My device (or pass a canonical ID via Developer Tools)."
+      required: true
+      selector:
+        device:
+          integration: googlefindmy
+    listen_seconds:
+      name: Listen first (optional)
+      description: >-
+        Seconds to wait before the search, 0 to 600, so that advertisements heard
+        meanwhile count as targets. Use it shortly after a start, when little has been
+        heard yet.
+      required: false
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 600
+          mode: box
+          unit_of_measurement: s
+
 trigger_device_refresh:
   name: Trigger device refresh
   description: >-

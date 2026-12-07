@@ -484,6 +484,20 @@
         }
       }
     },
+    "recover_beacon_clock": {
+      "name": "Beacon-Uhr wiederfinden",
+      "description": "Findet die Uhr eines Trackers, der per Bluetooth gehört, aber nie zugeordnet wird, etwa weil ein Batteriewechsel seine Uhr zurückgestellt hat. Vergleicht die Anzeigen, die zu keinem Gerät gepasst haben, mit dem Schlüssel dieses Trackers und merkt sich bei einem Treffer die Uhr, damit die lokale Bluetooth-Zuordnung wieder funktioniert. Sendet nichts, läuft nur bei Aufruf und belastet die CPU bis zu 5 Minuten; nur für Administratoren.",
+      "fields": {
+        "device_id": {
+          "name": "Gerät",
+          "description": "Wähle ein Gerät aus (oder übergib eine kanonische ID über die Entwicklerwerkzeuge)."
+        },
+        "listen_seconds": {
+          "name": "Erst zuhören (optional)",
+          "description": "Sekunden, die vor der Suche gewartet wird, 0 bis 600, damit in dieser Zeit gehörte Anzeigen als Ziele zählen. Nützlich kurz nach einem Start, wenn noch wenig gehört wurde."
+        }
+      }
+    },
     "trigger_device_refresh": {
       "name": "Geräteaktualisierung auslösen",
       "description": "Fordert sofort eine Datenaktualisierung für das Google-Konto des gewählten Google-Find-My-Buttons an.",
@@ -1030,6 +1044,9 @@
     },
     "beacon_diagnostic_busy": {
       "message": "Eine andere Beacon-Diagnose läuft bereits. Bitte nach ihrem Ende erneut versuchen."
+    },
+    "beacon_clock_recovery_busy": {
+      "message": "Eine andere Suche nach einer Beacon-Uhr läuft bereits. Bitte nach ihrem Ende erneut versuchen."
     },
     "poll_interval_not_whole_minutes": {
       "message": "Das Standort-Abfrageintervall muss eine ganze Zahl von Minuten sein; {value} ist es nicht."
