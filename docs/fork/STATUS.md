@@ -4,7 +4,7 @@ This file lives on the branch `fork/status` only. It records the state of
 work in this fork and the decisions behind it. It is not part of any pull
 request; keep it off feature branches.
 
-Last update: 2026-12-07.
+Last update: 2026-12-08.
 
 ## Remotes
 
@@ -23,16 +23,32 @@ integration version 1.15.43). Tag `1.9.0` is a direct ancestor of it.
 
 Problem: trackers that are heard over Bluetooth but never attributed
 locally, while their cloud reports still decrypt as own reports. Working
-assumption: a battery change set the tracker's clock back, so its EIDs lie
-outside the resolver's windows around the pairing date. Not measured yet;
-the live test decides.
+assumption: the tracker's clock does not run where the pairing date says, so
+its EIDs lie outside the resolver's windows around that date.
 
-What the branch adds (one commit on top of `main`, see `COMMIT` below):
+First live test (2026-12-08, first commit): `no_match` from one day ahead
+down to 0. What was observed since: the trackers that are not attributed are
+exactly those that were paired anew recently, the ones with their original
+pairing date resolve. Current hypothesis, not measured: such a tracker keeps
+counting across a new provisioning, so its clock runs ahead of the pairing
+date by its age. The second commit searches there.
+
+What the branch adds (two commits on top of `main`, see `COMMITS` below):
 
 * Action `googlefindmy.recover_beacon_clock` (administrators only, returns a
   response, sends nothing). It compares the advertisements that matched no
-  device with one tracker's key for every rotation boundary from one day
-  past `now - pair_date` down to 0.
+  device with one tracker's keys, rotation window by rotation window,
+  nearest to `now - pair_date` first: down to 0 and up to `ahead_days` past
+  it (default three years, at most the whole 32-bit counter).
+* Options: `listen_seconds`, `ahead_days`, `time_budget_seconds`, `min_rssi`,
+  `include_matched` (cross-check on a tracker that resolves normally; stores
+  nothing).
+* The response lists what was heard by signal strength, age and payload
+  length, never by EID or address, and gives two UTC dates to compare: the
+  provisioning the expectation rests on and, on a match, the day the found
+  clock showed 0.
+* Every candidate identity key of the device is searched, and for a device
+  with several FMDN components the component series.
 * A match is stored as a clock anchor (`googlefindmy_eid_clock_anchors`) and
   becomes a time basis `clock_anchor` beside `pair_date`; the regular
   lookup and lock take over from there.
@@ -43,22 +59,27 @@ State:
 | Step | State |
 |:--|:--|
 | Design reviewed | Done 2026-12-07 |
-| Implementation, tests, local checks | Done 2026-12-07 (results below) |
+| First live test | Done 2026-12-08: `no_match`, search did not reach ahead |
+| Search ahead, target check, cross-check | Done 2026-12-08 (second commit) |
+| Implementation, tests, local checks | Done 2026-12-07 and 2026-12-08 (results below) |
 | Pushed to `origin` | Done |
-| Live test | Open; waits for the household's go-ahead |
+| Second live test | Open |
 | Pull request to `upstream` | Open; only after a successful live test and explicit approval |
 
-COMMIT: `210205c791ca9f2c48db3ff93844cf11106e385c` (`feat(eid_resolver): recover a tracker's shifted beacon clock`).
+COMMITS:
 
-Local check results for that commit (2026-12-07, Python 3.14.10, Home
+* `210205c791ca9f2c48db3ff93844cf11106e385c` (`feat(eid_resolver): recover a tracker's shifted beacon clock`)
+* `0021f737691233e508fe13b737ab2411aec14aae` (`feat(eid_resolver): search a beacon clock ahead and verify the search`)
+
+Local check results for the second commit (2026-12-08, Python 3.14.10, Home
 Assistant 2026.10.4 from `poetry.lock`):
 
 | Check | Result |
 |:--|:--|
-| `python -m pytest --cov -q` | 14585 passed, 31 skipped, 0 failed; total coverage 87.69 % (floor 80 %) |
+| `python -m pytest --cov -q` | 14648 passed, 31 skipped, 1 failed (German form of address in one new text); total coverage 87.74 % (floor 80 %). The text was corrected and the translation tests rerun (87 passed); the full suite was not rerun after that one-line change. |
 | `python -m mypy --strict --install-types --non-interactive custom_components/googlefindmy tests script` | no issues in 779 source files |
 | `python -m ruff check .` and `ruff format --check .` | clean |
-| `pre-commit run --all-files` (mypy and pytest run separately, above) | all hooks passed |
+| ruff, codespell, bandit, doctoc, translation sync and placeholder check, run one by one | passed |
 
 Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`.
 
@@ -68,15 +89,19 @@ Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`.
 |:--|:--|:--|
 | 2026-12-07 | Own fork, pull request to `jleinenbach`, live test of the fork before the pull request. | The fix has to be shown to work on real trackers first. |
 | 2026-12-07 | First version is the action only. No automatic search; if one is built later, as an option that is off by default. | Decide after the live test shows the assumption holds. |
-| 2026-12-07 | Search range is `now - pair_date + 1 day` down to 0. | Covers a clock that resumed at a saved value, one that restarted at 0, and one that runs somewhat fast. |
+| 2026-12-07 | Search range is `now - pair_date + 1 day` down to 0. | Covers a clock that resumed at a saved value, one that restarted at 0, and one that runs somewhat fast. Superseded 2026-12-08. |
+| 2026-12-08 | Search nearest to the expectation first, down to 0 and three years ahead by default; reach and time budget are options. | The first live test found nothing behind; a clock that keeps counting across a new provisioning lies ahead. Three years are about 92 000 windows, about a minute on the live host. |
+| 2026-12-08 | The search thread sleeps briefly every 2 ms of work. | A search may now run for an hour; without the pauses every event loop wake-up waits about 5 ms for the interpreter lock (measured), with them 0.4 ms, for 13 % of the search rate. |
 | 2026-12-07 | The anchor is stored in a file of its own, not in the lock file. | A lock expires after 90 minutes without a sighting; the anchor must outlive that, and an older release finds its lock file unchanged. |
 | 2026-12-07 | Live switch by replacing the files of `custom_components/googlefindmy` in place, keeping the config entry. | Unique ids and device identifiers contain the config entry id; a new entry would create new entities and devices and need a new Google login. |
 
 ## Not done, on purpose
 
 * No automatic trigger for the search.
-* Only the EIK series is searched, not the component series of
-  multi-component devices (`docs/FMDN.md` S3.4.1).
+* The rotation periods 900 s and 3600 s of the phone heuristic are not
+  searched; the resolver does not build them for a tracker either.
+* Which tracker model keeps its clock across a new provisioning is not
+  written into the docs before a live match confirms it.
 * The diagnostics download does not list the stored anchors yet.
 
 ## Local environment notes
