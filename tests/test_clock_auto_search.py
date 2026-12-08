@@ -42,6 +42,7 @@ from custom_components.googlefindmy.eid_clock_recovery import (
     RESULT_TIME_BUDGET_EXHAUSTED,
     SEARCH_AHEAD_MAX_DAYS,
 )
+from tests.helpers.config_entries_stub import make_config_entry
 
 DAY = 86400
 NOW = 1_796_688_000
@@ -132,7 +133,6 @@ class _Harness:
         _Store.saves = 0
         self.unsubscribed = 0
         self.intervals: list[Any] = []
-        self.options: dict[str, Any] = {}
         # Cloud rows per Google device id, and the zones Home Assistant knows.
         self.rows: dict[str, Any] = {}
         self.zones: dict[str, Any] = {
@@ -186,7 +186,9 @@ class _Harness:
             self.tasks.append(task)
             return task
 
-        entry = SimpleNamespace(entry_id=ENTRY, options=self.options, data={})
+        entry = make_config_entry(entry_id=ENTRY)
+        # The entry's own options: a test switches the search off through it.
+        self.options: dict[str, Any] = entry.options
         self.hass: Any = SimpleNamespace(
             config_entries=SimpleNamespace(
                 async_get_entry=lambda entry_id: entry if entry_id == ENTRY else None
