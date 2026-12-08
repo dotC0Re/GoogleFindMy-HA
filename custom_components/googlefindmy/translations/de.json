@@ -498,11 +498,15 @@
         },
         "ahead_days": {
           "name": "Voraus suchen (optional)",
-          "description": "Wie viele Tage über die erwartete Uhr hinaus gesucht wird, 0 bis 49711. Rückwärts reicht die Suche immer bis null. Die Vorgabe von 1095 Tagen (drei Jahre) deckt einen Tracker ab, der seine Uhr beim erneuten Koppeln behalten hat; 49711 deckt jede mögliche Uhr ab und dauert am längsten."
+          "description": "Wie viele Tage über die erwartete Uhr hinaus gesucht wird, 0 bis 49711. Rückwärts reicht die Suche immer bis null. Um einen Zähler-Hinweis und um jede Uhr, die für einen anderen Tracker gespeichert ist, reicht sie so viele Tage nach beiden Seiten. Die Vorgabe von 1095 Tagen (drei Jahre) deckt einen Tracker ab, der seine Uhr beim erneuten Koppeln behalten hat; 49711 deckt jede mögliche Uhr ab und dauert am längsten."
+        },
+        "counter_hint": {
+          "name": "Zähler-Hinweis (optional)",
+          "description": "Ein Zähler, bei dem die Suche zusätzlich beginnt, 0 bis 4294967295: der Wert `counter` eines früheren Treffers, zum Beispiel eines anderen Trackers desselben Modells. Ohne Hinweis beginnt die Suche schon bei der erwarteten Uhr und bei den Uhren, die für andere Tracker gespeichert sind; ein Hinweis fügt eine weitere Stelle hinzu und wird zuerst probiert. Leer lassen, um ohne Hinweis zu suchen."
         },
         "time_budget_seconds": {
           "name": "Zeitbudget (optional)",
-          "description": "Sekunden, die die Suche laufen darf, 10 bis 14400. Zuerst werden die Uhren probiert, die der erwarteten am nächsten liegen; läuft die Zeit ab, ist der wahrscheinliche Teil schon durchsucht."
+          "description": "Sekunden, die die Suche laufen darf, 10 bis 14400. Zuerst werden die Uhren probiert, die den Stellen am nächsten liegen, an denen die Suche beginnt; läuft die Zeit ab, ist der wahrscheinliche Teil schon durchsucht."
         },
         "min_rssi": {
           "name": "Mindest-Signalstärke (optional)",

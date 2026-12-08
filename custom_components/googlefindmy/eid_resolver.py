@@ -49,6 +49,8 @@ from .const import DOMAIN
 from .coordinator import DeviceIdentity, GoogleFindMyCoordinator
 from .coordinator.helpers.identity import normalize_component_count
 from .eid_clock_recovery import (
+    CENTRE_ANCHOR,
+    CENTRE_HINT,
     RESULT_MATCH,
     RESULT_NO_TARGETS,
     SEARCH_AHEAD_DEFAULT_DAYS,
@@ -57,6 +59,7 @@ from .eid_clock_recovery import (
     ClockSearchResult,
     HeardEid,
     HeardEidBuffer,
+    SearchCentre,
     anchor_epoch,
     build_search_keys,
     counter_zero_date,
@@ -344,6 +347,8 @@ CLOCK_RECOVERY_MAX_LISTEN_S = 600
 # signal first. Enough to see whether a tracker held next to a scanner was
 # heard at all; the rest only lengthens the response.
 CLOCK_RECOVERY_REPORT_HEARD = 20
+# Stored anchors a recovery starts at besides the expectation, newest first.
+CLOCK_RECOVERY_MAX_ANCHOR_CENTRES = 8
 
 # Where a heard advertisement came from (``source`` in a recovery report).
 HEARD_UNRESOLVED = "unresolved"
@@ -5461,6 +5466,7 @@ class GoogleFindMyEIDResolver:
         time_budget_seconds: float = SEARCH_TIME_BUDGET_S,
         min_rssi: int | None = None,
         include_matched: bool = False,
+        counter_hint: int | None = None,
     ) -> dict[str, Any]:
         """Search the beacon clock of one tracker and remember it on a match.
 
@@ -5470,7 +5476,12 @@ class GoogleFindMyEIDResolver:
         EIDs of this tracker's keys, rotation window by rotation window,
         starting at the expected counter and moving away from it in both
         directions: down to zero and up to ``ahead_days`` past the
-        expectation. A match is stored as a :class:`ClockAnchor`, the lookup
+        expectation. The search starts at further counters as well and walks
+        outwards from all of them in turn: ``counter_hint`` if given, and the
+        clocks of the trackers whose anchor is stored, carried forward to
+        now (:meth:`_anchor_search_centres`), each with ``ahead_days`` to
+        either side. One clock that was found far from every expectation is
+        then the first place to look for the next tracker. A match is stored as a :class:`ClockAnchor`, the lookup
         table is rebuilt, and from the next advertisement on the tracker
         resolves through the normal path, which also creates its lock.
 
@@ -5504,6 +5515,12 @@ class GoogleFindMyEIDResolver:
                 match as targets. A cross-check of the search: for a tracker
                 that resolves normally the result must be a match with an
                 offset near zero. Such a match stores nothing.
+            counter_hint: A counter to start at besides the expected one,
+                for example the ``counter`` an earlier match returned for
+                another tracker. Taken as it is: the time passed since moves
+                a clock by one rotation window per 1024 s, which the walk
+                outwards covers in as many steps. The search goes
+                ``ahead_days`` to either side of the hint.
 
         Returns:
             A report without EIDs, addresses or key material. ``result`` is
@@ -5519,9 +5536,13 @@ class GoogleFindMyEIDResolver:
             (the counter a clock running since provisioning would show now)
             and ``expected_zero_date`` (the UTC date of that provisioning).
             A search adds ``counters_checked``, ``search_centre``,
-            ``searched_lowest``, ``searched_highest``, ``variants`` and
+            ``searched_lowest``, ``searched_highest``, ``centres`` (per
+            counter the search started at its ``source``, ``expected``,
+            ``hint`` or ``anchor``, the ``counter`` and the lowest and
+            highest counter tried around it), ``variants`` and
             ``duration_s``. A match adds ``variant``, ``reversed``,
             ``counter``, ``identity_key_index``, ``component``,
+            ``centre_source`` (the centre the match was found from),
             ``offset_seconds``, ``offset_rotations`` and ``offset_days``
             (found counter minus the expectation at the sighting),
             ``direction`` (``behind``, ``ahead`` or ``as_expected``),
@@ -5542,7 +5563,32 @@ class GoogleFindMyEIDResolver:
                 time_budget_seconds=time_budget_seconds,
                 min_rssi=min_rssi,
                 include_matched=include_matched,
+                counter_hint=counter_hint,
             )
+
+    def _anchor_search_centres(self, now_wall: float, reach: int) -> list[SearchCentre]:
+        """Return the clocks of the stored anchors, carried forward to now.
+
+        A tracker of the same make may run on a clock near one that was
+        found already, so the stored anchors are where a search looks before
+        it has walked far from the expectation. The newest
+        ``CLOCK_RECOVERY_MAX_ANCHOR_CENTRES`` are taken: every centre gets
+        an equal share of the search time, and a long list would thin out
+        the share of the expectation. The anchor of the searched device
+        itself is among them; if its clock moved, the old one is still the
+        best guess.
+        """
+        newest_first = sorted(
+            self._clock_anchors.values(),
+            key=lambda anchor: anchor.learned_at,
+            reverse=True,
+        )
+        centres: list[SearchCentre] = []
+        for anchor in newest_first[:CLOCK_RECOVERY_MAX_ANCHOR_CENTRES]:
+            counter = int(now_wall) - anchor.epoch
+            if 0 <= counter <= FHNA_COUNTER_MASK:
+                centres.append(SearchCentre(counter, CENTRE_ANCHOR, reach))
+        return centres
 
     async def _async_recover_beacon_clock(  # noqa: PLR0911, PLR0913 - early exits
         self,
@@ -5553,6 +5599,7 @@ class GoogleFindMyEIDResolver:
         time_budget_seconds: float,
         min_rssi: int | None,
         include_matched: bool,
+        counter_hint: int | None,
     ) -> dict[str, Any]:
         """Run one recovery; ``_clock_search_lock`` is held."""
         identity_keys = self._distinct_identity_keys(identities)
@@ -5600,6 +5647,7 @@ class GoogleFindMyEIDResolver:
             "time_budget_seconds": time_budget_seconds,
             "min_rssi": min_rssi,
             "include_matched": include_matched,
+            "counter_hint": counter_hint,
             "identity_keys": len(identity_keys),
             "component_series": len(components),
             "expected_basis": basis,
@@ -5609,13 +5657,23 @@ class GoogleFindMyEIDResolver:
         if not targets:
             return report
 
+        # The hint first, then the stored anchors, then the expectation:
+        # the order within one round of the walk. Around a hint and an
+        # anchor the search goes as far as it reaches past the expectation,
+        # on either side: such a counter says where a clock is, not which
+        # way it drifted.
+        reach = ahead_days * 86400
+        extra_centres = self._anchor_search_centres(now_wall, reach)
+        if counter_hint is not None:
+            extra_centres.insert(0, SearchCentre(counter_hint, CENTRE_HINT, reach))
         outcome = await self._async_run_clock_search(
             functools.partial(
                 search_clock_counter,
                 build_search_keys(identity_keys, components=components),
                 frozenset(targets),
                 centre=expected_now,
-                upper=expected_now + ahead_days * 86400,
+                upper=expected_now + reach,
+                extra_centres=tuple(extra_centres),
                 time_budget=time_budget_seconds,
             )
         )

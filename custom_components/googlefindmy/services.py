@@ -81,6 +81,7 @@ from .coordinator.helpers.registry import (
 from .eid_clock_recovery import (
     SEARCH_AHEAD_DEFAULT_DAYS,
     SEARCH_AHEAD_MAX_DAYS,
+    SEARCH_COUNTER_MAX,
     SEARCH_TIME_BUDGET_MAX_S,
     SEARCH_TIME_BUDGET_S,
 )
@@ -197,6 +198,11 @@ _RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
             vol.Coerce(int), vol.Range(min=_RSSI_MIN_DBM, max=0)
         ),
         vol.Optional("include_matched", default=False): vol.Boolean(),
+        # No default: without it the search starts at the expectation and
+        # at the stored anchors only.
+        vol.Optional("counter_hint"): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=SEARCH_COUNTER_MAX)
+        ),
     }
 )
 
@@ -1999,6 +2005,7 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
             time_budget_seconds=call.data["time_budget_seconds"],
             min_rssi=call.data.get("min_rssi"),
             include_matched=call.data["include_matched"],
+            counter_hint=call.data.get("counter_hint"),
         )
         outcome = report.get("result")
         if outcome == CLOCK_RECOVERY_NO_EIK:

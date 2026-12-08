@@ -8,7 +8,11 @@ never matched, although its identity key is right. Two causes are known: the
 clock fell behind (a battery change: it continues from the last value it
 stored, or from zero if it stores none), or it runs ahead of the pairing date
 (a tracker that keeps counting across a new provisioning instead of starting
-at zero).
+at zero). A third case is measured and unexplained: one tracker, provisioned
+anew shortly before (2026-12-08, n=1), ran on a counter about 78 years ahead
+of its pairing date, a value neither cause yields. The search therefore
+assumes nothing about why a clock is where it is; it only chooses where to
+look first.
 
 The Find Hub Network Accessory Specification (v1.3, section "Recovery from
 power loss") recommends that a Provider stores its clock at least once per day
@@ -24,7 +28,9 @@ of resolver state so that the search can run in an executor thread:
   search, and one for those that matched, for a cross-check of the search.
 * :func:`search_clock_counter` walks the rotation-aligned counters of a
   tracker's keys, nearest to the expectation first, and reports the counter
-  that yields a target.
+  that yields a target. It can start at further counters as well, a caller's
+  hint and the clocks of trackers whose anchor is stored, and then walks
+  outwards from all of them in turn.
 * :class:`ClockAnchor` is the persisted result: the wall-clock time at which
   the tracker's counter was zero. The resolver treats it as one more anchor
   next to the pairing date.
@@ -80,6 +86,9 @@ SEARCH_AHEAD_DEFAULT_DAYS: Final = 3 * 365
 # The reach that covers the whole 32-bit counter, whatever the expectation.
 SEARCH_AHEAD_MAX_DAYS: Final = -(-(FHNA_COUNTER_MASK + 1) // 86400)
 
+# The highest counter a caller may name as a hint: the end of the counter.
+SEARCH_COUNTER_MAX: Final = FHNA_COUNTER_MASK
+
 # Wall-clock limit of one search unless the caller asks for another. Measured
 # rates for 20-byte targets and one identity key: about 4 000 counters per
 # second on a desktop CPU, about 1 400 on a small virtual machine (that one
@@ -116,6 +125,13 @@ RESULT_NO_MATCH: Final = "no_match"
 RESULT_NO_TARGETS: Final = "no_targets"
 RESULT_TIME_BUDGET_EXHAUSTED: Final = "time_budget_exhausted"
 RESULT_CANCELLED: Final = "cancelled"
+
+# Where a counter the search starts at comes from: the clock a tracker would
+# show had it run since provisioning, a counter the caller supplied, and the
+# clock of a tracker whose anchor is stored, carried forward to now.
+CENTRE_EXPECTED: Final = "expected"
+CENTRE_HINT: Final = "hint"
+CENTRE_ANCHOR: Final = "anchor"
 
 # The P-256 variants come in pairs that share one scalar multiplication: the
 # 20-byte form is the 32-byte x coordinate cut to 20 bytes (see the comment on
@@ -394,6 +410,49 @@ def build_search_keys(
 
 
 @dataclass(slots=True, frozen=True)
+class SearchCentre:
+    """A counter the search starts at, besides the expected one.
+
+    Attributes:
+        counter: The counter; aligned and clamped to the 32-bit range by
+            the search.
+        source: :data:`CENTRE_HINT` or :data:`CENTRE_ANCHOR`.
+        reach: How far on either side of ``counter`` the search goes, in
+            seconds of the tracker's clock.
+    """
+
+    counter: int
+    source: str
+    reach: int
+
+
+@dataclass(slots=True, frozen=True)
+class CentreReach:
+    """How far the search got around one of its centres.
+
+    Attributes:
+        source: One of the ``CENTRE_*`` constants.
+        counter: The aligned counter the walk around this centre began at.
+        searched_lowest: Lowest counter tried there, ``None`` if none was.
+        searched_highest: Highest counter tried there, ``None`` if none was.
+    """
+
+    source: str
+    counter: int
+    searched_lowest: int | None
+    searched_highest: int | None
+
+    def as_report(self) -> dict[str, Any]:
+        """Return the reach as plain data for a response."""
+        return {
+            "source": self.source,
+            "counter": self.counter,
+            "searched_lowest": self.searched_lowest,
+            "searched_highest": self.searched_highest,
+        }
+
+
+@dataclass(slots=True, frozen=True)
 class ClockSearchResult:
     """Outcome of :func:`search_clock_counter`.
 
@@ -415,6 +474,8 @@ class ClockSearchResult:
     key_index: int | None = None
     component: int | None = None
     matched_eid: bytes | None = field(default=None, repr=False)
+    centres: tuple[CentreReach, ...] = ()
+    centre_source: str | None = None
 
     def as_report(self) -> dict[str, Any]:
         """Return the fields that may be shown: no EID, no key material."""
@@ -424,6 +485,7 @@ class ClockSearchResult:
             "search_centre": self.search_centre,
             "searched_lowest": self.searched_lowest,
             "searched_highest": self.searched_highest,
+            "centres": [centre.as_report() for centre in self.centres],
             "variants": self.variants,
             "duration_s": self.duration_s,
         }
@@ -433,6 +495,7 @@ class ClockSearchResult:
             report["counter"] = self.counter
             report["identity_key_index"] = self.key_index
             report["component"] = self.component
+            report["centre_source"] = self.centre_source
         return report
 
 
@@ -476,6 +539,101 @@ def _nearest_first(centre: int, lowest: int, highest: int) -> Iterator[int]:
             behind -= ROTATION_PERIOD
 
 
+def _centre_cells(
+    centres: Sequence[tuple[str, int]], lowest: int, highest: int
+) -> dict[int, tuple[str, int, int]]:
+    """Give every centre the part of ``[lowest, highest]`` nearest to it.
+
+    Returns ``centre -> (source, cell_lowest, cell_highest)``. The cells do
+    not overlap and together cover the range. ``centres`` holds aligned
+    counters inside the range; of two centres on one counter the first is
+    kept.
+    """
+    distinct: dict[int, str] = {}
+    for source, counter in centres:
+        distinct.setdefault(counter, source)
+    ordered = sorted(distinct)
+    cells: dict[int, tuple[str, int, int]] = {}
+    cell_lowest = lowest
+    for position, counter in enumerate(ordered):
+        if position + 1 < len(ordered):
+            # Half of the windows between two centres go to each; the
+            # middle one of an odd number goes to the upper centre.
+            windows_between = (ordered[position + 1] - counter) // ROTATION_PERIOD
+            cell_highest = counter + (windows_between - 1) // 2 * ROTATION_PERIOD
+        else:
+            cell_highest = highest
+        cells[counter] = (distinct[counter], cell_lowest, cell_highest)
+        cell_lowest = cell_highest + ROTATION_PERIOD
+    return cells
+
+
+def _plan_cells(
+    spans: Sequence[tuple[str, int, int, int]],
+) -> list[tuple[str, int, int, int]]:
+    """Turn the stretch wanted around each centre into cells to walk.
+
+    ``spans`` holds ``(source, centre, lowest, highest)`` per centre, all
+    aligned and with the centre inside its stretch. Stretches that touch or
+    overlap are joined, and every joined stretch is divided among the
+    centres inside it (:func:`_centre_cells`). The cells then cover exactly
+    what the stretches cover, each counter once, so walking every cell from
+    its centre outwards needs no record of what was tried.
+
+    Returns ``(source, centre, cell_lowest, cell_highest)`` per distinct
+    centre, in the order the centres were given.
+    """
+    joined: list[list[int]] = []
+    for lowest, highest in sorted((span[2], span[3]) for span in spans):
+        if joined and lowest <= joined[-1][1] + ROTATION_PERIOD:
+            joined[-1][1] = max(joined[-1][1], highest)
+        else:
+            joined.append([lowest, highest])
+    cells: dict[int, tuple[str, int, int]] = {}
+    for lowest, highest in joined:
+        cells.update(
+            _centre_cells(
+                [
+                    (source, centre)
+                    for source, centre, _low, _high in spans
+                    if lowest <= centre <= highest
+                ],
+                lowest,
+                highest,
+            )
+        )
+    order = dict.fromkeys(centre for _source, centre, _low, _high in spans)
+    return [
+        (cells[centre][0], centre, cells[centre][1], cells[centre][2])
+        for centre in order
+    ]
+
+
+def _round_robin(
+    cells: Sequence[tuple[str, int, int, int]],
+) -> Iterator[tuple[int, int]]:
+    """Yield ``(cell index, counter)``, one counter per cell in turn.
+
+    Every cell is walked from its centre outwards (:func:`_nearest_first`);
+    a cell that is used up drops out and the others continue. A search cut
+    short by its budget has then covered the same distance around every
+    centre.
+    """
+    walks = [
+        (index, _nearest_first(centre, cell_lowest, cell_highest))
+        for index, (_source, centre, cell_lowest, cell_highest) in enumerate(cells)
+    ]
+    while walks:
+        remaining: list[tuple[int, Iterator[int]]] = []
+        for index, walk in walks:
+            counter = next(walk, None)
+            if counter is None:
+                continue
+            yield index, counter
+            remaining.append((index, walk))
+        walks = remaining
+
+
 def _yield_interpreter() -> None:
     """Let other threads run; see :data:`_YIELD_AFTER_S`."""
     time.sleep(_YIELD_S)
@@ -488,6 +646,7 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     centre: int,
     upper: int,
     lower: int = 0,
+    extra_centres: Sequence[SearchCentre] = (),
     stop: threading.Event | None = None,
     time_budget: float = SEARCH_TIME_BUDGET_S,
     now: Callable[[], float] = time.monotonic,
@@ -498,7 +657,13 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     Walks the counters between ``lower`` and ``upper`` in steps of one
     rotation period, nearest to ``centre`` first: the likely case is a clock
     that is hours or days off, and a search that is cut short by its budget
-    has then covered the plausible part. Per counter and key the pseudorandom
+    has then covered the plausible part. Each of ``extra_centres`` adds the
+    stretch of its ``reach`` on either side of its counter. Where stretches
+    overlap they are divided among their centres, each getting the counters
+    nearest to it, and the walks take turns (:func:`_round_robin`): a clock
+    that is where a stored anchor or a caller's hint points is found within
+    a few counters, wherever the expected one lies. Per counter and key the
+    pseudorandom
     block is computed once and serialized for every form the resolver would
     try: an identity key in every variant that can produce a target of the
     lengths at hand, forward and reversed; a component series key as a
@@ -511,9 +676,12 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     Args:
         keys: The keys to derive from (:func:`build_search_keys`).
         targets: EIDs that were heard (20 or 32 bytes).
-        centre: The counter the search starts at; clamped into the range.
+        centre: The expected counter, where the search starts; clamped
+            into the range.
         upper: Highest counter to try; aligned down to a rotation boundary.
         lower: Lowest counter to try; the window containing it is included.
+        extra_centres: More counters to start at, tried before ``centre`` in
+            every round, each with its own reach.
         stop: Optional flag that cancels the search.
         time_budget: Wall-clock limit in seconds.
         now: Monotonic clock, injectable for tests.
@@ -552,6 +720,22 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
         )
 
     start = min(max(_aligned(centre), lowest), highest)
+    cells = _plan_cells(
+        [
+            *(
+                (
+                    extra.source,
+                    _aligned(extra.counter),
+                    _aligned(extra.counter - extra.reach),
+                    _aligned(extra.counter + extra.reach),
+                )
+                for extra in extra_centres
+            ),
+            (CENTRE_EXPECTED, start, lowest, highest),
+        ]
+    )
+    # Lowest and highest counter tried per cell, for the report.
+    reach: list[list[int | None]] = [[None, None] for _cell in cells]
     wanted = _wanted_lookup(targets)
     forward = frozenset(targets)
     checked = 0
@@ -565,6 +749,7 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
         variant: EidVariant | None = None,
         hit: tuple[bytes, bool] | None = None,
         key: SearchKey | None = None,
+        cell: int | None = None,
     ) -> ClockSearchResult:
         return ClockSearchResult(
             result=RESULT_MATCH if hit is not None else result,
@@ -580,10 +765,17 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
             key_index=key.index if key is not None else None,
             component=key.component if key is not None else None,
             matched_eid=hit[0] if hit is not None else None,
+            centres=tuple(
+                CentreReach(source, counter, low, high)
+                for (source, counter, _low, _high), (low, high) in zip(
+                    cells, reach, strict=True
+                )
+            ),
+            centre_source=cells[cell][0] if cell is not None else None,
         )
 
     legacy = EidVariant.LEGACY_SECP160R1_X20_BE
-    for counter in _nearest_first(start, lowest, highest):
+    for cell, counter in _round_robin(cells):
         if checked % _CHECK_EVERY == 0:
             if stop is not None and stop.is_set():
                 result = RESULT_CANCELLED
@@ -601,6 +793,11 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
             reached_low = counter
         if reached_high is None or counter > reached_high:
             reached_high = counter
+        cell_low, cell_high = reach[cell]
+        if cell_low is None or counter < cell_low:
+            reach[cell][0] = counter
+        if cell_high is None or counter > cell_high:
+            reach[cell][1] = counter
         prf_input = build_table10_prf_input(counter)
 
         for key in keys:
@@ -610,22 +807,22 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
             if key.component is not None:
                 eid = _serialize_variant(block, legacy)
                 if eid in forward:
-                    return _outcome(counter, legacy, (eid, False), key)
+                    return _outcome(counter, legacy, (eid, False), key, cell)
                 continue
 
             if want_20:
                 hit = wanted.get(_serialize_variant(block, legacy))
                 if hit is not None:
-                    return _outcome(counter, legacy, hit, key)
+                    return _outcome(counter, legacy, hit, key, cell)
             for long_variant, short_variant in _P256_PAIRS:
                 x_coordinate = _serialize_variant(block, long_variant)
                 if want_32:
                     hit = wanted.get(x_coordinate)
                     if hit is not None:
-                        return _outcome(counter, long_variant, hit, key)
+                        return _outcome(counter, long_variant, hit, key, cell)
                 if want_20:
                     hit = wanted.get(x_coordinate[:LEGACY_EID_LENGTH])
                     if hit is not None:
-                        return _outcome(counter, short_variant, hit, key)
+                        return _outcome(counter, short_variant, hit, key, cell)
 
     return _outcome()

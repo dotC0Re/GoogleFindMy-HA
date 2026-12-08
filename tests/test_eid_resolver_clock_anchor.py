@@ -22,6 +22,9 @@ import pytest
 from custom_components.googlefindmy import eid_resolver as resolver_module
 from custom_components.googlefindmy.coordinator import DeviceIdentity
 from custom_components.googlefindmy.eid_clock_recovery import (
+    CENTRE_ANCHOR,
+    CENTRE_EXPECTED,
+    CENTRE_HINT,
     RESULT_CANCELLED,
     RESULT_MATCH,
     RESULT_NO_MATCH,
@@ -30,10 +33,12 @@ from custom_components.googlefindmy.eid_clock_recovery import (
     SEARCH_TIME_BUDGET_S,
     ClockAnchor,
     HeardEid,
+    anchor_epoch,
 )
 from custom_components.googlefindmy.eid_resolver import (
     CLOCK_ANCHOR_TIME_BASIS,
     CLOCK_RECOVERY_BUSY,
+    CLOCK_RECOVERY_MAX_ANCHOR_CENTRES,
     CLOCK_RECOVERY_NO_EIK,
     CLOCK_RECOVERY_NO_PAIR_DATE,
     CLOCK_RECOVERY_REPORT_HEARD,
@@ -208,6 +213,7 @@ def _options(**overrides: Any) -> dict[str, Any]:
         "time_budget_seconds": SEARCH_TIME_BUDGET_S,
         "min_rssi": None,
         "include_matched": False,
+        "counter_hint": None,
         "identity_keys": 1,
         "component_series": 0,
     }
@@ -279,6 +285,14 @@ async def test_shifted_clock_is_recovered_and_resolves_afterwards(
         "search_centre": expected,
         "searched_lowest": counter,
         "searched_highest": ahead_limit,
+        "centres": [
+            {
+                "source": CENTRE_EXPECTED,
+                "counter": expected,
+                "searched_lowest": counter,
+                "searched_highest": ahead_limit,
+            }
+        ],
         "variants": 4,
         "duration_s": report["duration_s"],
         "variant": LEGACY.value,
@@ -286,6 +300,7 @@ async def test_shifted_clock_is_recovered_and_resolves_afterwards(
         "counter": counter,
         "identity_key_index": 0,
         "component": None,
+        "centre_source": CENTRE_EXPECTED,
         "offset_seconds": offset,
         "offset_rotations": offset // ROTATION_PERIOD,
         "offset_days": round(offset / DAY, 2),
@@ -1366,6 +1381,172 @@ async def test_later_search_replaces_the_anchor(at: Any) -> None:
     assert report["resolvable_now"] is True
     second_epoch = resolver._clock_anchors[REGISTRY_ID].epoch
     assert second_epoch - first_epoch == pytest.approx(2 * DAY, abs=ROTATION_PERIOD)
+
+
+# ---------------------------------------------------------------------------
+# Further places to start: a hint and the stored anchors
+# ---------------------------------------------------------------------------
+
+# A clock that neither restarted nor kept counting: decades ahead of the
+# pairing date, beyond any reach a search around the expectation has.
+FAR_AHEAD = 20_000 * DAY
+OTHER_REGISTRY_ID = "reg-other"
+
+
+@pytest.mark.asyncio
+async def test_a_counter_hint_finds_a_clock_no_reach_would_cover(at: Any) -> None:
+    """The counter of an earlier match is where the next search starts."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    eid = _tracker_eid(NOW, lag=-FAR_AHEAD)
+    assert _hear(resolver, eid) is None
+    counter = _tracker_counter(NOW, lag=-FAR_AHEAD)
+
+    without = await _recover(resolver, [_identity()])
+    # The hint was read three hours ago; the clock has moved on since.
+    hint = counter - 3 * 3600
+    report = await _recover(resolver, [_identity()], counter_hint=hint)
+
+    assert without["result"] == RESULT_NO_MATCH
+    assert without["counter_hint"] is None
+    assert report["result"] == RESULT_MATCH
+    assert report["counter_hint"] == hint
+    assert report["counter"] == counter
+    assert report["centre_source"] == CENTRE_HINT
+    assert report["direction"] == "ahead"
+    assert report["anchor_stored"] is True
+    assert report["resolvable_now"] is True
+    assert [centre["source"] for centre in report["centres"]] == [
+        CENTRE_HINT,
+        CENTRE_EXPECTED,
+    ]
+    assert report["centres"][0]["counter"] == _aligned(hint)
+    # A few windows around each centre, not the reach to either of them.
+    assert report["counters_checked"] <= 4 * 11 + 2
+    assert _hear(resolver, eid) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_stored_anchor_is_where_the_next_tracker_is_looked_for(
+    at: Any,
+) -> None:
+    """Two trackers on nearly the same far clock: the second needs no hint."""
+    searched = _identity(
+        registry_id=OTHER_REGISTRY_ID, canonical_id="can-other", identity_key=OTHER_EIK
+    )
+    resolver = _new_resolver(identities=[_identity(), searched])
+    # The first tracker's clock was found an hour ago.
+    first_counter = _tracker_counter(NOW - 3600, lag=-FAR_AHEAD)
+    resolver._clock_anchors[REGISTRY_ID] = _anchor(
+        epoch=anchor_epoch(NOW - 3600, first_counter),
+        counter=first_counter,
+        learned_at=NOW - 3600,
+    )
+    await resolver.async_refresh(wait=True)
+    # The second runs half a day apart from the first, under its own key.
+    apart = FAR_AHEAD + DAY // 2
+    eid = _tracker_eid(NOW, lag=-apart, eik=OTHER_EIK)
+    assert _hear(resolver, eid) is None
+    report = await _recover(resolver, [searched])
+
+    assert report["result"] == RESULT_MATCH
+    assert report["centre_source"] == CENTRE_ANCHOR
+    assert report["counter"] == _tracker_counter(NOW, lag=-apart)
+    assert report["counter_hint"] is None
+    anchor_centre = report["centres"][0]
+    assert anchor_centre["source"] == CENTRE_ANCHOR
+    # The stored clock carried forward by the hour that passed since.
+    assert anchor_centre["counter"] == pytest.approx(
+        _tracker_counter(NOW, lag=-FAR_AHEAD), abs=ROTATION_PERIOD
+    )
+    assert set(resolver._clock_anchors) == {REGISTRY_ID, OTHER_REGISTRY_ID}
+
+
+@pytest.mark.asyncio
+async def test_an_anchor_out_of_reach_costs_a_bounded_search(at: Any) -> None:
+    """A far anchor adds its own stretch, not everything up to it."""
+    resolver = _new_resolver()
+    counter = _tracker_counter(NOW, lag=-FAR_AHEAD)
+    resolver._clock_anchors[OTHER_REGISTRY_ID] = _anchor(
+        device_id=OTHER_REGISTRY_ID,
+        epoch=anchor_epoch(NOW, counter),
+        counter=counter,
+    )
+    resolver._unresolved_eids.note(_tracker_eid(NOW, eik=OTHER_EIK), float(NOW))
+
+    report = await _recover(resolver, [_identity()])
+
+    assert report["result"] == RESULT_NO_MATCH
+    expected = _aligned(NOW - PAIR_DATE)
+    around_expectation = (_aligned(NOW - PAIR_DATE + DAY)) // ROTATION_PERIOD + 1
+    around_anchor = 2 * (DAY // ROTATION_PERIOD) + 1
+    assert report["counters_checked"] == pytest.approx(
+        around_expectation + around_anchor, abs=2
+    )
+    assert report["search_centre"] == expected
+    by_source = {centre["source"]: centre for centre in report["centres"]}
+    assert by_source[CENTRE_EXPECTED]["searched_lowest"] == 0
+    assert by_source[CENTRE_ANCHOR]["searched_highest"] - by_source[CENTRE_ANCHOR][
+        "searched_lowest"
+    ] == pytest.approx(2 * DAY, abs=2 * ROTATION_PERIOD)
+
+
+def test_the_newest_anchors_become_centres_and_only_usable_ones(at: Any) -> None:
+    resolver = _new_resolver()
+    for index in range(CLOCK_RECOVERY_MAX_ANCHOR_CENTRES + 3):
+        resolver._clock_anchors[f"reg-{index}"] = _anchor(
+            device_id=f"reg-{index}",
+            epoch=NOW - 1_000_000 * (index + 1),
+            learned_at=NOW - 100 * index,
+        )
+    # A clock that would have left the 32-bit counter, and one not yet at 0.
+    resolver._clock_anchors["reg-wrapped"] = _anchor(
+        device_id="reg-wrapped", epoch=NOW - 2**32 - 5, learned_at=NOW + 1
+    )
+    resolver._clock_anchors["reg-future"] = _anchor(
+        device_id="reg-future", epoch=NOW + 5, learned_at=NOW + 2
+    )
+
+    centres = resolver._anchor_search_centres(float(NOW), 7 * DAY)
+
+    # The two unusable ones are the newest, so they take two of the places.
+    assert [centre.counter for centre in centres] == [
+        1_000_000 * (index + 1)
+        for index in range(CLOCK_RECOVERY_MAX_ANCHOR_CENTRES - 2)
+    ]
+    assert {centre.source for centre in centres} == {CENTRE_ANCHOR}
+    assert {centre.reach for centre in centres} == {7 * DAY}
+
+
+@pytest.mark.asyncio
+async def test_hint_and_anchors_reach_the_search_with_the_reach_of_the_call(
+    at: Any,
+) -> None:
+    resolver = _new_resolver()
+    resolver._clock_anchors[OTHER_REGISTRY_ID] = _anchor(
+        device_id=OTHER_REGISTRY_ID, epoch=NOW - 5_000_000
+    )
+    resolver._unresolved_eids.note(_tracker_eid(NOW, eik=OTHER_EIK), float(NOW))
+    seen: dict[str, Any] = {}
+
+    async def _recording_job(target: Any, *args: Any) -> Any:
+        seen.update(target.keywords)
+        target.keywords["stop"].set()
+        return target(*args)
+
+    resolver.hass.async_add_executor_job = _recording_job  # type: ignore[method-assign]
+
+    await _recover(resolver, [_identity()], ahead_days=30, counter_hint=123_456_789)
+
+    assert seen["centre"] == NOW - PAIR_DATE
+    assert seen["upper"] == NOW - PAIR_DATE + 30 * DAY
+    assert [
+        (centre.source, centre.counter, centre.reach)
+        for centre in seen["extra_centres"]
+    ] == [
+        (CENTRE_HINT, 123_456_789, 30 * DAY),
+        (CENTRE_ANCHOR, 5_000_000, 30 * DAY),
+    ]
 
 
 # ---------------------------------------------------------------------------

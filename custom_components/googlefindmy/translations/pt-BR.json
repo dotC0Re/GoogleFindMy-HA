@@ -498,11 +498,15 @@
         },
         "ahead_days": {
           "name": "Search ahead (optional)",
-          "description": "How many days past the expected clock the search reaches, 0 to 49711. The search always reaches back to zero. The default of 1095 days (three years) covers a tracker that kept its clock when it was paired anew; 49711 covers every possible clock and takes the longest."
+          "description": "How many days past the expected clock the search reaches, 0 to 49711. The search always reaches back to zero. Around a counter hint and around each clock stored for another tracker it reaches this many days to either side. The default of 1095 days (three years) covers a tracker that kept its clock when it was paired anew; 49711 covers every possible clock and takes the longest."
+        },
+        "counter_hint": {
+          "name": "Counter hint (optional)",
+          "description": "A counter the search starts at as well, 0 to 4294967295: the `counter` of an earlier match, for example of another tracker of the same model. Without a hint the search already starts at the expected clock and at the clocks stored for other trackers; a hint adds one more place and is tried first. Leave empty to search without one."
         },
         "time_budget_seconds": {
           "name": "Time budget (optional)",
-          "description": "Seconds the search may run, 10 to 14400. It tries the clocks nearest to the expected one first, so a search that runs out of time has covered the likely part."
+          "description": "Seconds the search may run, 10 to 14400. It tries the clocks nearest to each place it starts at first, so a search that runs out of time has covered the likely part."
         },
         "min_rssi": {
           "name": "Minimum signal strength (optional)",

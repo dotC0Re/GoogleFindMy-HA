@@ -8,6 +8,9 @@ import threading
 import pytest
 
 from custom_components.googlefindmy.eid_clock_recovery import (
+    CENTRE_ANCHOR,
+    CENTRE_EXPECTED,
+    CENTRE_HINT,
     RESULT_CANCELLED,
     RESULT_MATCH,
     RESULT_NO_MATCH,
@@ -18,8 +21,11 @@ from custom_components.googlefindmy.eid_clock_recovery import (
     ClockSearchResult,
     HeardEid,
     HeardEidBuffer,
+    SearchCentre,
     SearchKey,
     _nearest_first,
+    _plan_cells,
+    _round_robin,
     anchor_epoch,
     build_search_keys,
     counter_zero_date,
@@ -391,6 +397,7 @@ def test_search_result_shows_no_eid() -> None:
         "search_centre",
         "searched_lowest",
         "searched_highest",
+        "centres",
         "variants",
         "duration_s",
         "variant",
@@ -398,6 +405,7 @@ def test_search_result_shows_no_eid() -> None:
         "counter",
         "identity_key_index",
         "component",
+        "centre_source",
     }
 
 
@@ -419,9 +427,259 @@ def test_report_of_a_miss_has_no_match_fields() -> None:
         "search_centre": 1024,
         "searched_lowest": 0,
         "searched_highest": 2048,
+        "centres": [],
         "variants": 4,
         "duration_s": 0.1,
     }
+
+
+# ---------------------------------------------------------------------------
+# Several centres: a hint and stored anchors beside the expectation
+# ---------------------------------------------------------------------------
+
+# A clock far from the expectation, as one found on a tracker whose counter
+# neither restarted nor kept counting: about 2.4e9, rotation-aligned.
+FAR = 2_397_000 * ROTATION_PERIOD
+
+
+def _cell_windows(
+    spans: list[tuple[str, int, int, int]],
+) -> list[tuple[str, int, int, int]]:
+    """Plan cells for spans given in rotation windows; answer in windows."""
+    cells = _plan_cells(
+        [
+            (source, c * ROTATION_PERIOD, lo * ROTATION_PERIOD, hi * ROTATION_PERIOD)
+            for source, c, lo, hi in spans
+        ]
+    )
+    return [
+        (source, c // ROTATION_PERIOD, lo // ROTATION_PERIOD, hi // ROTATION_PERIOD)
+        for source, c, lo, hi in cells
+    ]
+
+
+def test_stretches_apart_stay_apart() -> None:
+    """Two centres whose stretches do not meet keep what they asked for."""
+    assert _cell_windows([("hint", 50, 45, 55), ("expected", 10, 0, 20)]) == [
+        ("hint", 50, 45, 55),
+        ("expected", 10, 0, 20),
+    ]
+
+
+def test_overlapping_stretches_are_divided_at_the_middle() -> None:
+    """Each centre gets the counters nearest to it; the union stays covered."""
+    assert _cell_windows([("hint", 30, 10, 50), ("expected", 20, 0, 40)]) == [
+        ("hint", 30, 25, 50),
+        ("expected", 20, 0, 24),
+    ]
+    # Touching stretches count as one: nothing in between is left out.
+    assert _cell_windows([("anchor", 30, 21, 40), ("expected", 10, 0, 20)]) == [
+        ("anchor", 30, 20, 40),
+        ("expected", 10, 0, 19),
+    ]
+
+
+def test_a_stretch_inside_another_does_not_cut_a_hole() -> None:
+    """The far side of a small stretch still belongs to the search."""
+    cells = _cell_windows([("anchor", 50, 48, 52), ("expected", 20, 0, 100)])
+    assert cells == [("anchor", 50, 35, 100), ("expected", 20, 0, 34)]
+
+
+def test_two_centres_on_one_counter_are_one_cell() -> None:
+    """The first named keeps the counter; the stretches are joined."""
+    assert _cell_windows([("hint", 20, 15, 25), ("expected", 20, 0, 40)]) == [
+        ("hint", 20, 0, 40)
+    ]
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [("hint", 30, 10, 50), ("expected", 20, 0, 40)],
+        [("anchor", 50, 48, 52), ("expected", 20, 0, 100)],
+        [
+            ("hint", 7, 0, 9),
+            ("anchor", 8, 3, 30),
+            ("anchor", 90, 80, 95),
+            ("expected", 40, 0, 60),
+        ],
+        [("anchor", 5, 5, 5), ("expected", 5, 5, 5)],
+    ],
+)
+def test_the_walk_tries_every_counter_of_the_stretches_once(
+    spans: list[tuple[str, int, int, int]],
+) -> None:
+    wanted: set[int] = set()
+    for _source, _centre, lowest, highest in spans:
+        wanted.update(range(lowest, highest + 1))
+    cells = _plan_cells(
+        [
+            (source, c * ROTATION_PERIOD, lo * ROTATION_PERIOD, hi * ROTATION_PERIOD)
+            for source, c, lo, hi in spans
+        ]
+    )
+    walked = [counter // ROTATION_PERIOD for _cell, counter in _round_robin(cells)]
+    assert len(walked) == len(set(walked))
+    assert set(walked) == wanted
+
+
+def test_the_walks_take_turns_from_their_centres() -> None:
+    """One counter per centre and round, in the order the centres were named."""
+    cells = _plan_cells(
+        [
+            ("hint", 50 * ROTATION_PERIOD, 48 * ROTATION_PERIOD, 52 * ROTATION_PERIOD),
+            (
+                "expected",
+                10 * ROTATION_PERIOD,
+                9 * ROTATION_PERIOD,
+                12 * ROTATION_PERIOD,
+            ),
+        ]
+    )
+    walked = [
+        (cell, counter // ROTATION_PERIOD) for cell, counter in _round_robin(cells)
+    ]
+    assert walked == [
+        (0, 50),
+        (1, 10),
+        (0, 51),
+        (1, 11),
+        (0, 49),
+        (1, 9),
+        (0, 52),
+        (1, 12),
+        (0, 48),
+    ]
+
+
+def test_a_hint_finds_a_clock_far_from_the_expectation_at_once() -> None:
+    """The case the hint exists for: a counter no reach from the expectation covers."""
+    target = _eid(FAR)
+
+    without = _search({target})
+    outcome = _search(
+        {target}, extra_centres=[SearchCentre(FAR, CENTRE_HINT, 10 * ROTATION_PERIOD)]
+    )
+
+    assert without.result == RESULT_NO_MATCH
+    assert outcome.result == RESULT_MATCH
+    assert outcome.counter == FAR
+    assert outcome.counters_checked == 1
+    assert outcome.centre_source == CENTRE_HINT
+    assert outcome.as_report()["centre_source"] == CENTRE_HINT
+    # The expectation stays what the report calls the centre of the search.
+    assert outcome.search_centre == CENTRE
+
+
+def test_a_hint_that_is_some_hours_old_still_leads_there() -> None:
+    """The clock moved on since the hint was read: a few windows further."""
+    moved = 20 * ROTATION_PERIOD  # not quite six hours
+    target = _eid(FAR + moved)
+
+    outcome = _search(
+        {target},
+        extra_centres=[SearchCentre(FAR + 5, CENTRE_HINT, 100 * ROTATION_PERIOD)],
+    )
+
+    assert outcome.result == RESULT_MATCH
+    assert outcome.counter == FAR + moved
+    # Two centres take turns, and each walks to both sides.
+    assert outcome.counters_checked <= 4 * 20 + 2
+
+
+def test_an_anchor_centre_is_named_as_the_source_of_its_match() -> None:
+    target = _eid(FAR - 3 * ROTATION_PERIOD)
+
+    outcome = _search(
+        {target},
+        extra_centres=[
+            SearchCentre(7 * ROTATION_PERIOD, CENTRE_HINT, 2 * ROTATION_PERIOD),
+            SearchCentre(FAR, CENTRE_ANCHOR, 10 * ROTATION_PERIOD),
+        ],
+    )
+
+    assert outcome.result == RESULT_MATCH
+    assert outcome.centre_source == CENTRE_ANCHOR
+
+
+def test_a_miss_reports_how_far_it_got_around_every_centre() -> None:
+    """All stretches walked to their ends, none of them twice."""
+    outcome = _search(
+        {_eid(BEHIND, eik=OTHER_EIK)},
+        extra_centres=[SearchCentre(FAR, CENTRE_ANCHOR, 10 * ROTATION_PERIOD)],
+    )
+
+    assert outcome.result == RESULT_NO_MATCH
+    assert outcome.counters_checked == 131 + 21
+    assert outcome.searched_lowest == 0
+    assert outcome.searched_highest == FAR + 10 * ROTATION_PERIOD
+    assert outcome.as_report()["centres"] == [
+        {
+            "source": CENTRE_ANCHOR,
+            "counter": FAR,
+            "searched_lowest": FAR - 10 * ROTATION_PERIOD,
+            "searched_highest": FAR + 10 * ROTATION_PERIOD,
+        },
+        {
+            "source": CENTRE_EXPECTED,
+            "counter": CENTRE,
+            "searched_lowest": 0,
+            "searched_highest": UPPER,
+        },
+    ]
+
+
+def test_a_search_cut_short_went_equally_far_around_every_centre() -> None:
+    """The budget ends the search; no centre was served before another."""
+    ticks = iter(range(10_000))
+
+    outcome = _search(
+        {_eid(BEHIND, eik=OTHER_EIK)},
+        upper=FHNA_COUNTER_MASK,
+        extra_centres=[SearchCentre(FAR, CENTRE_HINT, 100_000 * ROTATION_PERIOD)],
+        time_budget=2.5,
+        now=lambda: float(next(ticks)),
+    )
+
+    assert outcome.result == RESULT_TIME_BUDGET_EXHAUSTED
+    hint, expected = outcome.centres
+    assert (hint.source, expected.source) == (CENTRE_HINT, CENTRE_EXPECTED)
+    assert hint.searched_lowest is not None and hint.searched_highest is not None
+    assert (
+        expected.searched_lowest is not None and expected.searched_highest is not None
+    )
+    width_hint = hint.searched_highest - hint.searched_lowest
+    width_expected = expected.searched_highest - expected.searched_lowest
+    assert abs(width_hint - width_expected) <= ROTATION_PERIOD
+    assert outcome.counters_checked > 2
+
+
+def test_a_centre_outside_the_counter_is_brought_inside() -> None:
+    """A hint past the end of the 32-bit counter searches at its end."""
+    top = FHNA_COUNTER_MASK - FHNA_COUNTER_MASK % ROTATION_PERIOD
+    target = _eid(top)
+
+    outcome = _search(
+        {target},
+        extra_centres=[SearchCentre(2**40, CENTRE_HINT, ROTATION_PERIOD)],
+    )
+
+    assert outcome.result == RESULT_MATCH
+    assert outcome.counter == top
+
+
+def test_without_extra_centres_the_expectation_is_the_only_one() -> None:
+    outcome = _search({_eid(BEHIND, eik=OTHER_EIK)})
+
+    assert [centre.as_report() for centre in outcome.centres] == [
+        {
+            "source": CENTRE_EXPECTED,
+            "counter": CENTRE,
+            "searched_lowest": 0,
+            "searched_highest": UPPER,
+        }
+    ]
+    assert outcome.centre_source is None
 
 
 # ---------------------------------------------------------------------------

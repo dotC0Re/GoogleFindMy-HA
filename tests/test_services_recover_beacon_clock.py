@@ -14,6 +14,7 @@ from homeassistant.exceptions import ServiceValidationError
 from custom_components.googlefindmy import const, services
 from custom_components.googlefindmy.eid_clock_recovery import (
     SEARCH_AHEAD_MAX_DAYS,
+    SEARCH_COUNTER_MAX,
     SEARCH_TIME_BUDGET_MAX_S,
 )
 from custom_components.googlefindmy.eid_resolver import (
@@ -164,6 +165,7 @@ async def test_returns_the_resolver_report_for_the_selected_device(
         "time_budget_seconds": 300,
         "min_rssi": None,
         "include_matched": False,
+        "counter_hint": None,
     }
 
 
@@ -200,6 +202,7 @@ async def test_search_options_are_passed_on(harness: _Harness) -> None:
             time_budget_seconds=3600.9,
             min_rssi="-50",
             include_matched=True,
+            counter_hint="3000000000",
         )
     )
 
@@ -210,6 +213,7 @@ async def test_search_options_are_passed_on(harness: _Harness) -> None:
         "time_budget_seconds": 3600,
         "min_rssi": -50,
         "include_matched": True,
+        "counter_hint": 3000000000,
     }
     assert all(not isinstance(options[key], str) for key in options)
 
@@ -225,6 +229,9 @@ async def test_search_options_are_passed_on(harness: _Harness) -> None:
         {"min_rssi": 1},
         {"min_rssi": -128},
         {"include_matched": "perhaps"},
+        {"counter_hint": -1},
+        {"counter_hint": SEARCH_COUNTER_MAX + 1},
+        {"counter_hint": "somewhere"},
     ],
 )
 @pytest.mark.asyncio
@@ -249,6 +256,19 @@ async def test_the_whole_counter_is_within_the_accepted_reach(
     )
 
     assert call.data["ahead_days"] * 86400 > 0xFFFFFFFF
+
+
+@pytest.mark.asyncio
+async def test_a_counter_hint_may_be_any_counter_of_the_tracker(
+    harness: _Harness,
+) -> None:
+    """Zero and the end of the 32-bit counter are both accepted."""
+    await harness.register()
+
+    assert SEARCH_COUNTER_MAX == 0xFFFFFFFF
+    assert harness.call(counter_hint=0).data["counter_hint"] == 0
+    assert harness.call(counter_hint=0xFFFFFFFF).data["counter_hint"] == 0xFFFFFFFF
+    assert "counter_hint" not in harness.call().data
 
 
 @pytest.mark.asyncio
