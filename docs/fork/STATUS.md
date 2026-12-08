@@ -43,7 +43,7 @@ the tracker is attributed over Bluetooth again (confirmed the same day).
 The fourth commit lets the next search start at the stored anchors and at
 a counter given with the call.
 
-What the branch adds (nine commits on top of `main`, see `COMMITS` below):
+What the branch adds (eight commits on top of `main`, see `COMMITS` below):
 
 * Action `googlefindmy.recover_beacon_clock` (administrators only, returns a
   response, sends nothing). It compares the advertisements that matched no
@@ -83,7 +83,7 @@ What the branch adds (nine commits on top of `main`, see `COMMITS` below):
   covered the same width around every centre. The response lists the
   centres (`centres`) and names the one a match was found from
   (`centre_source`).
-* Automatic search (`clock_auto_search.py`, commits five to eight), behind
+* Automatic search (`clock_auto_search.py`, commits five to seven, documented in the eighth), behind
   the config entry option `automatic_clock_search`, on by default. One
   search per event: after a pairing date that is new to the installation
   and at most 30 days old, and for a device that was matched before, is
@@ -108,7 +108,7 @@ State:
 | Key material check | Done 2026-12-08 (third commit); live call open |
 | Third live test | Done 2026-12-08: `match` by a search of the whole counter; attribution over Bluetooth confirmed |
 | Search at a hint and at stored anchors | Done 2026-12-08 (fourth commit); live call open |
-| Automatic search, repair issue, option | Done 2026-12-08 (commits five to nine); live test open |
+| Automatic search, repair issue, option | Done 2026-12-08 (commits five to eight); live test open |
 | Pull request to `upstream` | Open; only after a successful live test and explicit approval |
 
 COMMITS:
@@ -150,7 +150,7 @@ Local check results for the fourth commit (2026-12-08, same environment):
 | `python -m ruff check .` and `ruff format --check .` | clean |
 | codespell, bandit, translation sync and placeholder check | passed |
 
-Local check results for commits five to nine (2026-12-08, same environment):
+Local check results for commits five to eight (2026-12-08, same environment):
 
 | Check | Result |
 |:--|:--|
