@@ -16,11 +16,14 @@ from custom_components.googlefindmy.clock_auto_search import (
     AUTO_SEARCH_AHEAD_DAYS,
     AUTO_SEARCH_GRACE_S,
     AUTO_SEARCH_PAIR_DATE_MAX_AGE_S,
+    AUTO_SEARCH_PRESENCE_MAX_AGE_S,
+    AUTO_SEARCH_SILENT_AFTER_S,
     AUTO_SEARCH_TIME_BUDGET_S,
     AUTO_SEARCH_WAIT_LIMIT_S,
     STATE_NOT_FOUND,
     STATE_PENDING,
     TRIGGER_PAIR_DATE,
+    TRIGGER_SILENT,
     BeaconClockAutoSearch,
     DeviceRecord,
     pair_date_raises_event,
@@ -49,13 +52,16 @@ ENTRY = "entry-1"
 # Arbitrary test bytes, no real key material.
 EIK = bytes(range(32))
 
+# Arbitrary coordinates of the home zone of the tests.
+HOME = (10.0, 20.0)
+
 MODULE_LOGGER = "custom_components.googlefindmy.clock_auto_search"
 
 
 def _identity(registry_id: str = DEVICE, **overrides: Any) -> DeviceIdentity:
     fields: dict[str, Any] = {
         "registry_id": registry_id,
-        "canonical_id": f"can-{registry_id}",
+        "canonical_id": f"account:{registry_id}",
         "identity_key": EIK,
         "config_entry_id": ENTRY,
         "pair_date": PAIR_DATE,
@@ -127,6 +133,17 @@ class _Harness:
         self.unsubscribed = 0
         self.intervals: list[Any] = []
         self.options: dict[str, Any] = {}
+        # Cloud rows per Google device id, and the zones Home Assistant knows.
+        self.rows: dict[str, Any] = {}
+        self.zones: dict[str, Any] = {
+            "zone.home": SimpleNamespace(
+                attributes={
+                    "latitude": HOME[0],
+                    "longitude": HOME[1],
+                    "radius": 100.0,
+                }
+            )
+        }
         self.tasks: list[asyncio.Task[Any]] = []
 
         def _track(_hass: Any, _action: Any, interval: Any) -> Any:
@@ -175,11 +192,36 @@ class _Harness:
                 async_get_entry=lambda entry_id: entry if entry_id == ENTRY else None
             ),
             async_create_background_task=_create,
-            data={DOMAIN: {}},
+            data={DOMAIN: {"entries": {ENTRY: SimpleNamespace(coordinator=self)}}},
+            states=SimpleNamespace(get=self.zones.get),
         )
         self.resolver = _Resolver()
         self.search = BeaconClockAutoSearch(self.hass, self.resolver)
         self.hass.data[DOMAIN][DATA_CLOCK_AUTO_SEARCH] = self.search
+
+    def get_device_location_data(self, device_id: str) -> Any:
+        """Coordinator double: the cached cloud row of a device."""
+        return self.rows.get(device_id)
+
+    def at_home(self, seen: int, registry_id: str = DEVICE, **overrides: Any) -> None:
+        """Let the cloud place a device at home by an own report of ``seen``."""
+        self.rows[registry_id] = {
+            "latitude": HOME[0] + 0.0002,
+            "longitude": HOME[1],
+            "last_seen": seen,
+            "is_own_report": True,
+            "is_network_report": False,
+            **overrides,
+        }
+
+    async def silent(self) -> int:
+        """A device matched before, then silent for long enough; return now."""
+        self.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
+        self.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW - 60)
+        await self.search.async_start()
+        await self.tick(NOW)
+        assert self.search.event_for(DEVICE) is None
+        return NOW + AUTO_SEARCH_SILENT_AFTER_S
 
     async def tick(self, now: int) -> None:
         await self.search.async_tick(now=now)
@@ -265,6 +307,8 @@ async def test_a_new_pairing_date_raises_one_event_and_is_remembered(
                     "pair_date": PAIR_DATE,
                     "retry": False,
                 },
+                "last_match": None,
+                "silent_for": None,
             }
         }
     }
@@ -874,3 +918,258 @@ async def test_the_issue_texts_exist_in_english_and_german() -> None:
         english["issues"]["beacon_clock_not_found"]["title"]
         != german["issues"]["beacon_clock_not_found"]["title"]
     )
+
+
+# --- Silent although present ---------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_silent_at_home_with_foreign_advertisements_raises_one_search(
+    harness: _Harness,
+) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    await harness.tick(now)
+
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.trigger, event.created, event.pair_date) == (
+        TRIGGER_SILENT,
+        now,
+        None,
+    )
+    # No grace period: the regular lookup had hours.
+    await harness.finish()
+    assert len(harness.resolver.calls) == 1
+    stored = _Store.payload["devices"][DEVICE]
+    assert stored["last_match"] == NOW - 60
+    assert stored["silent_for"] == NOW - 60
+
+
+@pytest.mark.asyncio
+async def test_not_yet_silent_long_enough_raises_nothing(harness: _Harness) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    await harness.tick(now - 1)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(None, id="no cloud position"),
+        pytest.param({"latitude": HOME[0] + 0.01}, id="outside the home zone"),
+        pytest.param({"age": AUTO_SEARCH_PRESENCE_MAX_AGE_S + 1}, id="old report"),
+        pytest.param({"age": -60}, id="report from the future"),
+        pytest.param({"is_own_report": False}, id="not an own report"),
+        pytest.param({"is_network_report": True}, id="report of the network"),
+        pytest.param({"latitude": None}, id="no coordinates"),
+        pytest.param({"last_seen": None}, id="no time"),
+    ],
+)
+async def test_an_absent_tracker_never_raises_an_event(
+    harness: _Harness, row: dict[str, Any] | None
+) -> None:
+    now = await harness.silent()
+    if row is not None:
+        overrides = dict(row)
+        age = overrides.pop("age", 600)
+        harness.at_home(now - age, **overrides)
+
+    # Silent for hours and for days, with foreign advertisements in range.
+    for later in (0, 3600, 5 * DAY):
+        await harness.tick(now + later)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+    assert harness.issues == {}
+
+
+@pytest.mark.asyncio
+async def test_without_a_home_zone_nobody_is_at_home(harness: _Harness) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    harness.zones.clear()
+    await harness.tick(now)
+    assert harness.search.event_for(DEVICE) is None
+
+    harness.zones["zone.home"] = SimpleNamespace(attributes={"latitude": HOME[0]})
+    await harness.tick(now + 60)
+    assert harness.search.event_for(DEVICE) is None
+
+
+@pytest.mark.asyncio
+async def test_silence_without_unmatched_advertisements_raises_nothing(
+    harness: _Harness,
+) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    harness.resolver.targets = 0
+    await harness.tick(now)
+    assert harness.search.event_for(DEVICE) is None
+
+    # Heard later, still present: now it is an event.
+    harness.resolver.targets = 2
+    harness.at_home(now + 3000)
+    await harness.tick(now + 3600)
+    event = harness.search.event_for(DEVICE)
+    assert event is not None and event.trigger == TRIGGER_SILENT
+    await harness.finish()
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_was_never_matched_is_not_silent(
+    harness: _Harness,
+) -> None:
+    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
+    await harness.search.async_start()
+    await harness.tick(NOW)
+    harness.at_home(NOW + 5 * DAY - 600)
+    await harness.tick(NOW + 5 * DAY)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_silence_counts_from_the_start_of_the_watch(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Matched yesterday, remembered in the store; then a restart.
+    _Store.payload = {
+        "devices": {DEVICE: {"pair_date": NOW - 400 * DAY, "last_match": NOW - DAY}}
+    }
+    stored = _Store.payload
+    restarted = _Harness(monkeypatch)
+    _Store.payload = stored
+    restarted.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
+    await restarted.search.async_start()
+    restarted.at_home(NOW - 600)
+    await restarted.tick(NOW)
+    # The resolver lost its matches with the restart: no verdict yet.
+    assert restarted.search.event_for(DEVICE) is None
+
+    later = NOW + AUTO_SEARCH_SILENT_AFTER_S
+    restarted.at_home(later - 600)
+    await restarted.tick(later)
+    event = restarted.search.event_for(DEVICE)
+    assert event is not None and event.trigger == TRIGGER_SILENT
+    await restarted.finish()
+
+
+@pytest.mark.asyncio
+async def test_one_event_per_silence(harness: _Harness) -> None:
+    now = await harness.silent()
+    harness.resolver.report = {"result": RESULT_NO_TARGETS}
+    harness.resolver.targets = 1
+    harness.at_home(now - 600)
+    await harness.tick(now)
+    await harness.finish()
+    # The event could not be searched and expires.
+    harness.resolver.targets = 0
+    expired = now + AUTO_SEARCH_WAIT_LIMIT_S + 1
+    await harness.tick(expired)
+    assert harness.search.event_for(DEVICE) is None
+
+    # Still silent, still at home, heard again: the silence had its event.
+    harness.resolver.targets = 1
+    harness.at_home(expired + 3000)
+    await harness.tick(expired + 3600)
+    assert harness.search.event_for(DEVICE) is None
+    calls = len(harness.resolver.calls)
+
+    # Matched again and silent once more: a new silence, a new event.
+    matched = expired + 7200
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=matched)
+    await harness.tick(matched + 60)
+    again = matched + AUTO_SEARCH_SILENT_AFTER_S
+    harness.at_home(again - 600)
+    await harness.tick(again)
+    event = harness.search.event_for(DEVICE)
+    assert event is not None and event.trigger == TRIGGER_SILENT
+    await harness.finish()
+    assert len(harness.resolver.calls) == calls + 1
+
+
+@pytest.mark.asyncio
+async def test_a_silent_event_is_searched_only_while_still_at_home(
+    harness: _Harness,
+) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    # The action is searching: the event waits.
+    harness.resolver.running = True
+    await harness.tick(now)
+    assert harness.search.event_for(DEVICE) is not None
+    assert harness.resolver.calls == []
+
+    # Meanwhile the tracker left: the report grows old, nothing is searched.
+    harness.resolver.running = False
+    await harness.tick(now + 2 * 3600)
+    assert harness.resolver.calls == []
+
+    # Back at home: searched.
+    harness.at_home(now + 3 * 3600 - 60)
+    await harness.tick(now + 3 * 3600)
+    await harness.finish()
+    assert len(harness.resolver.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_match_settles_a_silent_event(harness: _Harness) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    harness.resolver.running = True
+    await harness.tick(now)
+    assert harness.search.event_for(DEVICE) is not None
+
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=now + 30)
+    await harness.tick(now + 60)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_silent_search_that_finds_nothing_raises_the_issue(
+    harness: _Harness,
+) -> None:
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    harness.resolver.report = {"result": RESULT_NO_MATCH}
+    await harness.tick(now)
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+    assert set(harness.issues) == {ISSUE_ID}
+
+    # The requested search does not ask where the tracker is: the user did.
+    harness.rows.clear()
+    assert await harness.search.async_request_retry(DEVICE, now=now + 600) is True
+    await harness.finish()
+    assert len(harness.resolver.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_switched_off_raises_no_silent_event(harness: _Harness) -> None:
+    harness.options[OPT_AUTOMATIC_CLOCK_SEARCH] = False
+    now = await harness.silent()
+    harness.at_home(now - 600)
+    await harness.tick(now)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_last_match_is_written_in_steps(harness: _Harness) -> None:
+    await harness.silent()
+    saves = _Store.saves
+    # A tracker that is heard all the time causes no write per look.
+    for minute in range(1, 30):
+        harness.resolver.sightings[DEVICE] = SimpleNamespace(
+            observed_at=NOW + minute * 60
+        )
+        await harness.tick(NOW + minute * 60 + 5)
+    assert _Store.saves == saves
+
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW + 3600)
+    await harness.tick(NOW + 3605)
+    assert _Store.saves == saves + 1
+    assert _Store.payload["devices"][DEVICE]["last_match"] == NOW + 3600

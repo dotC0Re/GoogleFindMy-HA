@@ -11,12 +11,24 @@ the likely cause:
   installation has not seen for it and that is recent. A tracker that was
   provisioned anew does not have to restart its clock (one was measured 78
   years ahead of its pairing date, ``docs/FMDN.md`` S3.3.1).
+* ``silent``: silent although present. The device was matched over Bluetooth
+  before, has not been for ``AUTO_SEARCH_SILENT_AFTER_S``, the cloud places
+  it inside ``zone.home`` by an own report at most
+  ``AUTO_SEARCH_PRESENCE_MAX_AGE_S`` old, and advertisements that matched no
+  device are heard. All four at once: a tracker that is away is silent for
+  the plain reason that it is away, and raises nothing. One event per
+  silence: the next one needs a Bluetooth match in between. The time without
+  a match counts from the start of this module at the earliest, because the
+  resolver knows its matches in memory only.
 
 An event is not a search yet. It waits, in this order:
 
 1. for ``AUTO_SEARCH_GRACE_S`` after it was raised, so that the regular
    lookup can match the tracker first. A match at or after the pairing date
    settles the event without a search: the clock is where it is expected.
+   A ``silent`` event skips this wait, the lookup had hours; it is searched
+   only while the device is still present at home, and a match after it
+   was raised settles it.
 2. for advertisements that matched no device. Without them a search has
    nothing to compare, and a tracker that is not in range is not searched.
 3. for a running search to end. One search runs at a time.
@@ -42,7 +54,11 @@ Limits, stated because they follow from what the module can know:
 * Whether the advertisements that matched no device come from the tracker of
   the event is not known before the search; a neighbour's tracker in range
   is enough to start it. The grace period and the recency of the pairing
-  date keep such searches rare, they do not rule them out.
+  date keep such searches rare for ``pair_date``, they do not rule them out;
+  only ``silent`` knows that its tracker is at home.
+* Presence rests on the cloud position. With automatic location polling off
+  for a device (the default) no fresh own report arrives, and ``silent``
+  never fires for it.
 * The config entry option ``automatic_clock_search`` (on by default) switches
   the events of that entry's devices off. The action is not affected.
 
@@ -65,6 +81,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
+from homeassistant.util.location import distance
 
 from .const import (
     DEFAULT_AUTOMATIC_CLOCK_SEARCH,
@@ -106,12 +123,26 @@ AUTO_SEARCH_WAIT_LIMIT_S: Final = 48 * 3600
 AUTO_SEARCH_TIME_BUDGET_S: Final = 2 * 3600.0
 AUTO_SEARCH_AHEAD_DAYS: Final = SEARCH_AHEAD_MAX_DAYS
 
+# A device that was matched over Bluetooth before counts as silent after this
+# long without a match.
+AUTO_SEARCH_SILENT_AFTER_S: Final = 3 * 3600
+
+# The own report that places a silent device at home may be this old.
+AUTO_SEARCH_PRESENCE_MAX_AGE_S: Final = 3600
+
+# The last match is written to the store in steps of this size, not on every
+# advertisement.
+_LAST_MATCH_SAVE_STEP_S: Final = 3600
+
+HOME_ZONE_ENTITY_ID: Final = "zone.home"
+
 TRIGGER_PAIR_DATE: Final = "pair_date"
+TRIGGER_SILENT: Final = "silent"
 
 STATE_PENDING: Final = "pending"
 STATE_NOT_FOUND: Final = "not_found"
 
-_TRIGGERS: Final = frozenset({TRIGGER_PAIR_DATE})
+_TRIGGERS: Final = frozenset({TRIGGER_PAIR_DATE, TRIGGER_SILENT})
 _STATES: Final = frozenset({STATE_PENDING, STATE_NOT_FOUND})
 
 # What ``async_tick`` did with an event, for the tests and the DEBUG record.
@@ -196,16 +227,25 @@ class DeviceRecord:
         pair_date: Pairing date last seen for the device, ``None`` if it never
             reported one.
         event: The open or failed event, ``None`` if there is none.
+        last_match: Wall-clock second of a Bluetooth match of the device, kept
+            so that "was matched before" outlives a restart. Written in
+            steps, so it may lag the last match by up to an hour.
+        silent_for: The last match the device's ``silent`` event was raised
+            after; the next one needs a later match.
     """
 
     pair_date: int | None = None
     event: SearchEvent | None = None
+    last_match: int | None = None
+    silent_for: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return the stored form."""
         return {
             "pair_date": self.pair_date,
             "event": self.event.as_dict() if self.event is not None else None,
+            "last_match": self.last_match,
+            "silent_for": self.silent_for,
         }
 
 
@@ -264,6 +304,8 @@ def records_from_stored(raw: object) -> dict[str, DeviceRecord]:
         records[registry_id] = DeviceRecord(
             pair_date=_positive_int(stored.get("pair_date")),
             event=_event_from_stored(stored.get("event")),
+            last_match=_positive_int(stored.get("last_match")),
+            silent_for=_positive_int(stored.get("silent_for")),
         )
     return records
 
@@ -309,6 +351,8 @@ class BeaconClockAutoSearch:
         self._search_task: asyncio.Task[str] | None = None
         # Two config entries that set up at once start the same instance.
         self._start_lock = asyncio.Lock()
+        # Second of the first look after a start: silence counts from here.
+        self._watching_since: int | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -378,7 +422,10 @@ class BeaconClockAutoSearch:
         now_s = int(time.time() if now is None else now)
         identities = self._resolver.clock_search_identities()
         changed = self._prune_records(identities)
+        if self._watching_since is None:
+            self._watching_since = now_s
         changed |= self._note_identities(identities, now_s)
+        changed |= self._note_silence(identities, now_s)
         changed |= self._settle_events(identities, now_s)
         if changed:
             await self._async_save()
@@ -497,11 +544,8 @@ class BeaconClockAutoSearch:
             for registry_id, record in self._records.items()
             if record.event is not None
             and record.event.state == STATE_PENDING
-            and (
-                record.event.retry
-                or now_s - record.event.created >= AUTO_SEARCH_GRACE_S
-            )
             and identities.get(registry_id)
+            and self._event_ready(record.event, identities[registry_id][0], now_s)
         ]
         if not ready:
             return
@@ -513,6 +557,126 @@ class BeaconClockAutoSearch:
             self._async_search(registry_id, list(identities[registry_id])),
             name="googlefindmy_clock_auto_search",
         )
+
+    def _event_ready(
+        self, event: SearchEvent, identity: DeviceIdentity, now_s: int
+    ) -> bool:
+        """Return whether a pending event may be searched now.
+
+        A requested search is: the user asked for it. A ``silent`` event is
+        while its device is still present at home. Any other waits for the
+        grace period.
+        """
+        if event.retry:
+            return True
+        if event.trigger == TRIGGER_SILENT:
+            return self._present_at_home(identity, now_s)
+        return now_s - event.created >= AUTO_SEARCH_GRACE_S
+
+    # ------------------------------------------------------------------
+    # Silent although present
+    # ------------------------------------------------------------------
+
+    def _note_silence(
+        self, identities: Mapping[str, Sequence[DeviceIdentity]], now_s: int
+    ) -> bool:
+        """Remember Bluetooth matches and raise the ``silent`` events."""
+        changed = False
+        watching_since = self._watching_since or now_s
+        targets: int | None = None
+        for registry_id, device_identities in identities.items():
+            record = self._records.get(registry_id)
+            sighting = self._resolver.last_confirmed_sighting(registry_id)
+            seen = _positive_int(getattr(sighting, "observed_at", None))
+            stored = record.last_match if record is not None else None
+            last_match = max(seen or 0, stored or 0) or None
+            if last_match is None:
+                # Never matched over Bluetooth: nothing fell silent.
+                continue
+            if record is None:
+                record = self._records[registry_id] = DeviceRecord()
+            if stored is None or last_match - stored >= _LAST_MATCH_SAVE_STEP_S:
+                record.last_match = last_match
+                changed = True
+            if record.event is not None:
+                continue
+            if record.silent_for is not None and last_match <= record.silent_for:
+                # This silence had its event.
+                continue
+            if now_s - max(last_match, watching_since) < AUTO_SEARCH_SILENT_AFTER_S:
+                continue
+            identity = device_identities[0]
+            if not self._entry_enabled(getattr(identity, "config_entry_id", None)):
+                continue
+            if targets is None:
+                targets = self._resolver.clock_search_target_count()
+            if targets <= 0 or not self._present_at_home(identity, now_s):
+                continue
+            record.last_match = last_match
+            record.silent_for = last_match
+            record.event = SearchEvent(trigger=TRIGGER_SILENT, created=now_s)
+            changed = True
+            _LOGGER.debug(
+                "Automatic clock search: event %s raised for device %s",
+                TRIGGER_SILENT,
+                registry_id,
+            )
+        return changed
+
+    def _cloud_row(self, identity: DeviceIdentity) -> Mapping[str, Any] | None:
+        """Return the cached cloud location row of a device, if there is one."""
+        bucket = self.hass.data.get(DOMAIN)
+        entries = bucket.get("entries") if isinstance(bucket, Mapping) else None
+        if not isinstance(entries, Mapping):
+            return None
+        runtime = entries.get(getattr(identity, "config_entry_id", None))
+        for holder in (runtime, getattr(runtime, "coordinator", None)):
+            reader = getattr(holder, "get_device_location_data", None)
+            if callable(reader):
+                # The coordinator keys its rows by the Google id without the
+                # account prefix a canonical id may carry.
+                row = reader(str(identity.canonical_id).rsplit(":", 1)[-1])
+                return row if isinstance(row, Mapping) else None
+        return None
+
+    def _present_at_home(  # noqa: PLR0911 - fails closed, one reason per exit
+        self, identity: DeviceIdentity, now_s: int
+    ) -> bool:
+        """Return whether a fresh own report places the device inside ``zone.home``.
+
+        Fails closed: no row, a report of the network, an old report, no
+        coordinates or no home zone all mean "not known to be at home". The
+        position is compared, never logged.
+        """
+        row = self._cloud_row(identity)
+        if row is None:
+            return False
+        if not row.get("is_own_report") or row.get("is_network_report"):
+            return False
+        seen = row.get("last_seen")
+        if isinstance(seen, bool) or not isinstance(seen, (int, float)):
+            return False
+        if not 0 <= now_s - seen <= AUTO_SEARCH_PRESENCE_MAX_AGE_S:
+            return False
+        home = self.hass.states.get(HOME_ZONE_ENTITY_ID)
+        attributes = getattr(home, "attributes", None)
+        if not isinstance(attributes, Mapping):
+            return False
+        values = (
+            row.get("latitude"),
+            row.get("longitude"),
+            attributes.get("latitude"),
+            attributes.get("longitude"),
+            attributes.get("radius"),
+        )
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            for value in values
+        ):
+            return False
+        latitude, longitude, home_latitude, home_longitude, radius = values
+        away = distance(latitude, longitude, home_latitude, home_longitude)
+        return away is not None and away <= radius
 
     # ------------------------------------------------------------------
     # The search
