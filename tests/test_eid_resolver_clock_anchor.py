@@ -1609,3 +1609,38 @@ def test_resolver_without_an_anchor_store_schedules_nothing() -> None:
 
     assert resolver._clock_anchors == {}
     assert resolver.hass.pending == []  # type: ignore[attr-defined]
+
+
+# --- What the automatic search reads ------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_automatic_search_reads_identities_targets_and_the_lock(
+    at: Any,
+) -> None:
+    resolver = _new_resolver(
+        identities=[
+            _identity(),
+            _identity(identity_key=OTHER_EIK),
+            _identity(registry_id=OTHER_REGISTRY_ID, canonical_id="can-other"),
+        ]
+    )
+    assert resolver.clock_search_identities() == {}
+    await resolver.async_refresh(wait=True)
+
+    grouped = resolver.clock_search_identities()
+    assert {key: len(value) for key, value in grouped.items()} == {
+        REGISTRY_ID: 2,
+        OTHER_REGISTRY_ID: 1,
+    }
+
+    assert resolver.clock_search_target_count() == 0
+    _hear(resolver, _tracker_eid(NOW, lag=-500 * DAY))
+    assert resolver.clock_search_target_count() == 1
+    # Too old to be a target: gone from the count as well.
+    at(NOW + 46 * 60)
+    assert resolver.clock_search_target_count() == 0
+
+    assert resolver.clock_search_running is False
+    async with resolver._clock_search_lock:
+        assert resolver.clock_search_running is True

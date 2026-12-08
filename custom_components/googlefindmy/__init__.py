@@ -167,6 +167,7 @@ from .const import (
     CONTRIBUTOR_MODE_IN_ALL_AREAS,
     DATA_AAS_TOKEN,
     DATA_AUTH_METHOD,
+    DATA_CLOCK_AUTO_SEARCH,
     DATA_EID_RESOLVER,
     DATA_SECRET_BUNDLE,
     DEFAULT_CONTRIBUTOR_MODE,
@@ -336,6 +337,7 @@ def get_proto_decoders() -> Mapping[ProtoDecoderModuleName, ModuleType]:
     return _PROTO_DECODER_CACHE_PROXY
 
 
+from .clock_auto_search import BeaconClockAutoSearch  # noqa: E402
 from .eid_resolver import GoogleFindMyEIDResolver  # noqa: E402
 from .SpotApi.GetEidInfoForE2eeDevices.get_owner_key import (  # noqa: E402
     forget_owner_key_refresh_state,
@@ -3083,6 +3085,7 @@ class GoogleFindMyDomainData(TypedDict, total=False):
     ecdsa_acceleration_info: dict[str, str | None]
     entries: dict[str, RuntimeData]
     eid_resolver: GoogleFindMyEIDResolver
+    clock_auto_search: BeaconClockAutoSearch
     discovery_manager: DiscoveryManager
     fcm_lock: asyncio.Lock
     fcm_receiver: FcmReceiverHAType
@@ -10512,6 +10515,12 @@ async def _async_ensure_shared_eid_resolver(
     # Immediate refresh keeps BLE resolution available before the first
     # boundary-aligned timer fires after startup/reload.
     await resolver.async_refresh(wait=True)
+    # The automatic clock search lives and dies with the resolver it calls.
+    auto_search = domain_bucket.get(DATA_CLOCK_AUTO_SEARCH)
+    if not isinstance(auto_search, BeaconClockAutoSearch):
+        auto_search = BeaconClockAutoSearch(hass, resolver)
+        domain_bucket[DATA_CLOCK_AUTO_SEARCH] = auto_search
+    await auto_search.async_start()
 
 
 def _bluetooth_loaded(hass: HomeAssistant) -> bool:
@@ -10626,6 +10635,9 @@ async def _async_release_shared_singletons_if_last(
         if isinstance(resolver, GoogleFindMyEIDResolver):
             hass.async_create_task(resolver.async_refresh())
         return False
+    auto_search = bucket.pop(DATA_CLOCK_AUTO_SEARCH, None)
+    if isinstance(auto_search, BeaconClockAutoSearch):
+        auto_search.stop()
     if isinstance(resolver, GoogleFindMyEIDResolver):
         resolver.stop()
     bucket.pop(DATA_EID_RESOLVER, None)

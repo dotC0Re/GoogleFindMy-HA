@@ -22,6 +22,8 @@ from typing import Final, Literal
 DOMAIN: str = "googlefindmy"
 # Shared hass.data key for the global EID resolver instance
 DATA_EID_RESOLVER: Final[Literal["eid_resolver"]] = "eid_resolver"
+# Shared hass.data key for the automatic beacon clock search beside it.
+DATA_CLOCK_AUTO_SEARCH: Final[Literal["clock_auto_search"]] = "clock_auto_search"
 # Latest config entry schema version handled by this integration.
 CONFIG_ENTRY_VERSION: int = 2
 # Integration version. MUST be bumped together with manifest.json "version" and
@@ -605,6 +607,9 @@ OPT_SEMANTIC_LOCATIONS: str = "semantic_locations"
 OPT_CONTRIBUTOR_MODE: str = "contributor_mode"
 OPT_IGNORED_DEVICES: str = "ignored_devices"
 OPT_DELETE_CACHES_ON_REMOVE: str = "delete_caches_on_remove"
+# Whether a tracker whose pairing date changed, or that fell silent at home,
+# gets one beacon clock search without a call (``clock_auto_search.py``).
+OPT_AUTOMATIC_CLOCK_SEARCH: str = "automatic_clock_search"
 OPT_STALE_THRESHOLD: str = "stale_threshold"
 OPT_SHOW_LOCATION_AGE: str = "show_location_age"
 OPT_SPEED_GATE_ENABLED: str = "speed_gate_enabled"
@@ -650,6 +655,7 @@ OPTION_KEYS: tuple[str, ...] = (
     OPT_MAP_VIEW_ENABLED,
     OPT_SEMANTIC_LOCATIONS,
     OPT_DELETE_CACHES_ON_REMOVE,
+    OPT_AUTOMATIC_CLOCK_SEARCH,
     OPT_CONTRIBUTOR_MODE,
     OPT_STALE_THRESHOLD,
     OPT_SHOW_LOCATION_AGE,
@@ -769,6 +775,7 @@ DEFAULT_MAP_VIEW_TOKEN_EXPIRATION: bool = False
 DEFAULT_MAP_VIEW_ENABLED: bool = True
 
 DEFAULT_DELETE_CACHES_ON_REMOVE: bool = True
+DEFAULT_AUTOMATIC_CLOCK_SEARCH: bool = True
 
 # Stale threshold: After this many seconds without a location update,
 # the tracker state becomes "unknown". This is always enabled.
@@ -870,6 +877,7 @@ DEFAULT_OPTIONS: dict[str, object] = {
     OPT_MAP_VIEW_ENABLED: DEFAULT_MAP_VIEW_ENABLED,
     OPT_SEMANTIC_LOCATIONS: {},
     OPT_DELETE_CACHES_ON_REMOVE: DEFAULT_DELETE_CACHES_ON_REMOVE,
+    OPT_AUTOMATIC_CLOCK_SEARCH: DEFAULT_AUTOMATIC_CLOCK_SEARCH,
     OPT_CONTRIBUTOR_MODE: DEFAULT_CONTRIBUTOR_MODE,
     OPT_STALE_THRESHOLD: DEFAULT_STALE_THRESHOLD,
     OPT_SHOW_LOCATION_AGE: DEFAULT_SHOW_LOCATION_AGE,
@@ -1535,6 +1543,7 @@ __all__ = [
     "OPT_MAP_VIEW_ENABLED",
     "OPTION_KEYS",
     "OPT_DELETE_CACHES_ON_REMOVE",
+    "OPT_AUTOMATIC_CLOCK_SEARCH",
     "OPT_STALE_THRESHOLD",
     "OPT_SHOW_LOCATION_AGE",
     "OPT_SPEED_GATE_ENABLED",
@@ -1572,6 +1581,7 @@ __all__ = [
     "DEFAULT_MAP_VIEW_TOKEN_EXPIRATION",
     "DEFAULT_MAP_VIEW_ENABLED",
     "DEFAULT_DELETE_CACHES_ON_REMOVE",
+    "DEFAULT_AUTOMATIC_CLOCK_SEARCH",
     "DEFAULT_STALE_THRESHOLD",
     "DEFAULT_SHOW_LOCATION_AGE",
     "DEFAULT_OPTIONS",
