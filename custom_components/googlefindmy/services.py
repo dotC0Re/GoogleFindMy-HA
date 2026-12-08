@@ -35,6 +35,7 @@ from homeassistant.exceptions import (
 )
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.service import async_register_admin_service
 
@@ -89,6 +90,11 @@ from .eid_resolver import (
     CLOCK_RECOVERY_NO_EIK,
     _normalize_encrypted_blob,
 )
+from .key_check import (
+    async_check_device_keys,
+    async_decrypt_identity_key,
+    async_fetch_device_list,
+)
 from .map_view import _is_map_view_enabled_for_entry
 
 _LOGGER = logging.getLogger(__name__)
@@ -126,6 +132,7 @@ def _service_validation_error(
 SERVICE_REBUILD_DEVICE_REGISTRY: str = "rebuild_device_registry"
 SERVICE_READ_BEACON_STATE: str = "read_beacon_state"
 SERVICE_RECOVER_BEACON_CLOCK: str = "recover_beacon_clock"
+SERVICE_CHECK_DEVICE_KEYS: str = "check_device_keys"
 
 _BLE_ADDRESS_PATTERN = re.compile(r"^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$")
 _EID_HEX_PATTERN = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -161,6 +168,13 @@ _CLOCK_RECOVERY_KEY_TIMEOUT_S = 45.0
 # a Bluetooth controller reports (dBm).
 _CLOCK_RECOVERY_MIN_BUDGET_S = 10
 _RSSI_MIN_DBM = -127
+_CHECK_DEVICE_KEYS_SCHEMA = vol.Schema(
+    {
+        vol.Required("device_id"): str,
+        vol.Optional("refresh", default=False): vol.Boolean(),
+    }
+)
+
 _RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
     {
         vol.Required("device_id"): str,
@@ -1997,6 +2011,63 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
             )
         return report
 
+    async def async_check_device_keys_service(call: ServiceCall) -> dict[str, Any]:
+        """Compare the key material held for one tracker across its sources.
+
+        The comparison and the report are ``key_check``'s; this handler
+        resolves the device, asks the resolver for the keys it would use and
+        supplies the two functions that reach outside: decrypting an
+        encrypted identity key and, with ``refresh``, fetching the device
+        list once more. Reads only: no device data is stored, and nothing is
+        sent to the tracker (``docs/FMDN.md``, section S14).
+        """
+        await _async_authorize_device_call(hass, call, call.data.get("device_id"), ctx)
+        device_id = str(call.data["device_id"])
+        runtime, canonical_id = await _resolve_runtime_for_device_id(device_id)
+        coordinator = getattr(runtime, "coordinator", None)
+        if coordinator is None:
+            raise _service_validation_error(
+                "No key material is available for this device.",
+                translation_key="beacon_keys_unavailable",
+            )
+        cache = getattr(coordinator, "cache", None)
+
+        # The keys the resolver would use. Having none is a finding of the
+        # check, not an error: the sources are compared all the same.
+        resolver = hass.data.get(DOMAIN, {}).get(DATA_EID_RESOLVER)
+        resolver_identities: list[Any] = []
+        if resolver is not None:
+            try:
+                async with asyncio.timeout(_CLOCK_RECOVERY_KEY_TIMEOUT_S):
+                    resolver_identities = await resolver._normalize_identities(
+                        _active_device_identities(coordinator, canonical_id),
+                        cache=cache,
+                    )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("EIK not usable: %s", type(err).__name__)
+
+        async def _decrypt(blob: bytes, owner_key_version: int | None) -> list[bytes]:
+            return await async_decrypt_identity_key(
+                blob, owner_key_version, cache=cache, canonical_id=canonical_id
+            )
+
+        async def _fetch() -> Any:
+            return await async_fetch_device_list(
+                session=async_get_clientsession(hass), cache=cache
+            )
+
+        return await async_check_device_keys(
+            coordinator,
+            canonical_id=canonical_id,
+            # The id the caller gave: a Home Assistant device id is one of
+            # the ids the coordinator's record may be filed under, and a
+            # Google id given instead only repeats ``canonical_id``.
+            registry_id=device_id,
+            resolver_identities=resolver_identities,
+            decrypt=_decrypt,
+            fetch_device_list=_fetch if call.data["refresh"] else None,
+        )
+
     # ---- Actual service registrations (global; visible even without entries) ----
     # NOTE: Field validation lives in the handlers; services.yaml only
     # describes the fields for the UI. The maintenance actions pass
@@ -2045,5 +2116,13 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         SERVICE_RECOVER_BEACON_CLOCK,
         async_recover_beacon_clock_service,
         _RECOVER_BEACON_CLOCK_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_CHECK_DEVICE_KEYS,
+        async_check_device_keys_service,
+        _CHECK_DEVICE_KEYS_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )

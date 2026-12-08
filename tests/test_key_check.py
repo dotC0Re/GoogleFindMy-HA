@@ -1,0 +1,703 @@
+# tests/test_key_check.py
+"""Tests for the read-only key comparison behind ``check_device_keys``."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from custom_components.googlefindmy import key_check
+from custom_components.googlefindmy.FMDNCrypto.sha import calculate_truncated_sha256
+from custom_components.googlefindmy.key_check import (
+    FRESH_NO_REGISTRATION,
+    FRESH_NOT_LISTED,
+    SOURCE_CACHE,
+    SOURCE_FRESH,
+    SOURCE_LAST,
+    SOURCE_LIVE,
+    async_check_device_keys,
+    find_device,
+    fingerprint,
+    read_row,
+    registration_report,
+    utc_date,
+)
+from custom_components.googlefindmy.ProtoDecoders import Common_pb2, DeviceUpdate_pb2
+from google.protobuf.message import DecodeError
+
+# Two identity keys: the one Google stores now and one from before a new
+# provisioning. Arbitrary test bytes, no real key material.
+EIK_NOW = bytes(range(32))
+EIK_OLD = bytes(range(100, 132))
+BLOB_NOW = b"\xa1" * 60
+BLOB_OLD = b"\xb2" * 60
+ACCOUNT_KEY = b"\xc3" * 44
+
+CANONICAL_ID = "account:device-1"
+REGISTRY_ID = "ha-device-1"
+
+# 2026-11-16 00:00:00 UTC and 2025-05-01 00:00:00 UTC.
+PAIR_NOW = 1794787200
+PAIR_OLD = 1746057600
+
+
+def _time(seconds: int) -> bytes:
+    return Common_pb2.Time(seconds=seconds).SerializeToString()
+
+
+def _registration(
+    *,
+    blob: bytes = BLOB_NOW,
+    key: bytes | None = EIK_NOW,
+    pair_date: int = PAIR_NOW,
+) -> Any:
+    """Build a registration whose stored derived keys belong to ``key``."""
+    registration = DeviceUpdate_pb2.DeviceRegistration()
+    secrets = registration.encryptedUserSecrets
+    secrets.encryptedIdentityKey = blob
+    secrets.ownerKeyVersion = 3
+    secrets.encryptedAccountKey = ACCOUNT_KEY
+    secrets.creationDate.seconds = pair_date
+    registration.pairDate = pair_date
+    if key is not None:
+        registration.recoveryKey = calculate_truncated_sha256(key, 0x01)
+        registration.ringKey = calculate_truncated_sha256(key, 0x02)
+        registration.unwantedTrackingKey = calculate_truncated_sha256(key, 0x03)
+    return registration
+
+
+def _device_list(registration: Any | None, *, canonical_id: str = "device-1") -> Any:
+    device_list = DeviceUpdate_pb2.DevicesList()
+    other = device_list.deviceMetadata.add()
+    other.identifierInformation.canonicIds.canonicId.add().id = "someone-else"
+    device = device_list.deviceMetadata.add()
+    device.identifierInformation.canonicIds.canonicId.add().id = canonical_id
+    if registration is not None:
+        device.information.deviceRegistration.CopyFrom(registration)
+    return device_list
+
+
+def _row(
+    *,
+    key: bytes | None = None,
+    blob: bytes | None = BLOB_NOW,
+    pair_date: int | None = PAIR_NOW,
+    **extra: Any,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {"id": CANONICAL_ID, **extra}
+    if key is not None:
+        row["identity_key"] = key
+    if blob is not None:
+        row["encrypted_identity_key"] = blob
+        row["owner_key_version"] = 3
+    if pair_date is not None:
+        row["pair_date"] = pair_date
+    return row
+
+
+def _coordinator(
+    *,
+    cache: dict[str, Any] | None = None,
+    live: list[dict[str, Any]] | None = None,
+    last: list[dict[str, Any]] | None = None,
+) -> Any:
+    return SimpleNamespace(
+        _device_location_data=cache or {},
+        data=live or [],
+        _last_device_list=last or [],
+    )
+
+
+class _Decrypt:
+    """Decrypt double: a fixed table from encrypted key to identity keys."""
+
+    def __init__(self, table: dict[bytes, list[bytes]] | None = None) -> None:
+        self.table = {BLOB_NOW: [EIK_NOW], BLOB_OLD: [EIK_OLD]}
+        if table is not None:
+            self.table = table
+        self.calls: list[tuple[bytes, int | None]] = []
+        self.error: Exception | None = None
+
+    async def __call__(self, blob: bytes, version: int | None) -> list[bytes]:
+        self.calls.append((blob, version))
+        if self.error is not None:
+            raise self.error
+        return self.table.get(blob, [])
+
+
+def _identity(key: bytes, pair_date: int = PAIR_NOW) -> Any:
+    return SimpleNamespace(
+        identity_key=key, pair_date=pair_date, secrets_creation_date=pair_date
+    )
+
+
+async def _check(
+    coordinator: Any,
+    *,
+    resolver: list[Any] | None = None,
+    decrypt: _Decrypt | None = None,
+    fetch: Any = None,
+) -> dict[str, Any]:
+    return await async_check_device_keys(
+        coordinator,
+        canonical_id=CANONICAL_ID,
+        registry_id=REGISTRY_ID,
+        resolver_identities=[_identity(EIK_NOW)] if resolver is None else resolver,
+        decrypt=decrypt or _Decrypt(),
+        fetch_device_list=fetch,
+    )
+
+
+def _secret_forms(*values: bytes) -> list[str]:
+    """Return the text forms a leaked value could take in a report."""
+    forms: list[str] = []
+    for value in values:
+        forms.append(value.hex())
+        forms.append(value.hex().upper())
+        forms.append(repr(value))
+    return forms
+
+
+# ---------------------------------------------------------------------------
+# Fingerprints and dates
+# ---------------------------------------------------------------------------
+
+
+def test_a_fingerprint_is_four_hex_characters_and_stable() -> None:
+    value = fingerprint(EIK_NOW)
+    assert len(value) == 4
+    assert int(value, 16) >= 0
+    assert fingerprint(EIK_NOW) == value
+    assert fingerprint(bytearray(EIK_NOW)) == value
+    assert fingerprint(EIK_OLD) != value
+
+
+def test_a_fingerprint_is_no_prefix_of_a_hash_used_elsewhere() -> None:
+    """SHA-256 over the bare identity key is the key of own location reports."""
+    plain = hashlib.sha256(EIK_NOW).hexdigest()
+    assert not plain.startswith(fingerprint(EIK_NOW))
+    for suffix in (0x01, 0x02, 0x03):
+        derived = calculate_truncated_sha256(EIK_NOW, suffix).hex()
+        assert not derived.startswith(fingerprint(EIK_NOW))
+
+
+@pytest.mark.parametrize(
+    ("seconds", "expected"),
+    [
+        (PAIR_NOW, "2026-11-16"),
+        (PAIR_NOW + 86399, "2026-11-16"),
+        (float(PAIR_OLD), "2025-05-01"),
+        (0, None),
+        (-5, None),
+        (None, None),
+        (True, None),
+        ("1794787200", None),
+        (10**20, None),
+    ],
+)
+def test_a_date_is_a_utc_calendar_day_or_nothing(
+    seconds: object, expected: str | None
+) -> None:
+    assert utc_date(seconds) == expected
+
+
+# ---------------------------------------------------------------------------
+# Reading a coordinator record
+# ---------------------------------------------------------------------------
+
+
+def test_a_missing_record_is_not_present() -> None:
+    source = read_row(SOURCE_LIVE, None)
+    assert source.present is False
+    assert source.keys == ()
+
+
+def test_a_record_is_read_under_either_spelling_and_from_hex() -> None:
+    source = read_row(
+        SOURCE_LIVE,
+        {
+            "identityKey": EIK_NOW.hex(),
+            "identityKeyCandidates": [EIK_NOW, EIK_OLD.hex(), b"short", 7, None],
+            "encryptedIdentityKey": BLOB_NOW.hex(),
+            "owner_key_version": "3",
+            "encryptedAccountKey": ACCOUNT_KEY,
+            "pairDate": PAIR_NOW,
+        },
+    )
+    assert source.present is True
+    assert source.identity_keys == (EIK_NOW, EIK_OLD)
+    assert source.encrypted_identity_key == BLOB_NOW
+    assert source.owner_key_version == 3
+    assert source.encrypted_account_key == ACCOUNT_KEY
+    assert source.pair_date == PAIR_NOW
+
+
+def test_a_record_without_usable_values_is_present_but_empty() -> None:
+    source = read_row(
+        SOURCE_LIVE,
+        {"identity_key": "not hex", "owner_key_version": True, "last_seen": True},
+    )
+    assert source.present is True
+    assert source.identity_keys == ()
+    assert source.encrypted_identity_key is None
+    assert source.owner_key_version is None
+    assert source.report_time is None
+
+
+def test_the_key_bytes_stay_out_of_the_repr() -> None:
+    source = read_row(SOURCE_CACHE, _row(key=EIK_NOW))
+    source.decrypted = (EIK_OLD,)
+    text = repr(source)
+    for form in _secret_forms(EIK_NOW, EIK_OLD, BLOB_NOW):
+        assert form not in text
+
+
+# ---------------------------------------------------------------------------
+# The registration of a fresh device list
+# ---------------------------------------------------------------------------
+
+
+def test_a_device_is_found_with_or_without_the_account_prefix() -> None:
+    device_list = _device_list(_registration(), canonical_id="account:device-1")
+    assert find_device(device_list, "device-1") is not None
+    assert find_device(device_list, "other-account:device-1") is not None
+    assert find_device(device_list, "device-2") is None
+
+
+def test_a_device_is_found_under_the_phone_form_of_its_ids() -> None:
+    device_list = DeviceUpdate_pb2.DevicesList()
+    device = device_list.deviceMetadata.add()
+    ids = device.identifierInformation.phoneInformation.canonicIds
+    ids.canonicId.add().id = "device-1"
+    assert find_device(device_list, CANONICAL_ID) is device
+
+
+def test_derived_keys_that_belong_to_the_decrypted_key_match() -> None:
+    report = registration_report(_registration(), [EIK_NOW])["derived_keys"]
+    assert report == {
+        "recovery_key": {"stored_length": 8, "matches": True},
+        "ring_key": {"stored_length": 8, "matches": True},
+        "unwanted_tracking_key": {"stored_length": 8, "matches": True},
+    }
+
+
+def test_derived_keys_of_another_identity_key_do_not_match() -> None:
+    report = registration_report(_registration(key=EIK_OLD), [EIK_NOW])
+    assert [item["matches"] for item in report["derived_keys"].values()] == [
+        False,
+        False,
+        False,
+    ]
+
+
+def test_a_derived_key_matches_when_any_candidate_yields_it() -> None:
+    report = registration_report(_registration(), [EIK_OLD, EIK_NOW])
+    assert report["derived_keys"]["ring_key"]["matches"] is True
+
+
+def test_derived_keys_are_undecided_without_a_comparison() -> None:
+    nothing_stored = registration_report(_registration(key=None), [EIK_NOW])
+    assert nothing_stored["derived_keys"]["ring_key"] == {
+        "stored_length": 0,
+        "matches": None,
+    }
+    no_key = registration_report(_registration(), [])
+    assert no_key["derived_keys"]["ring_key"] == {"stored_length": 8, "matches": None}
+
+    other_form = _registration()
+    other_form.ringKey = b"\x01" * 24
+    report = registration_report(other_form, [EIK_NOW])["derived_keys"]
+    assert report["ring_key"] == {"stored_length": 24, "matches": None}
+    assert report["recovery_key"]["matches"] is True
+
+
+def test_a_registration_without_rotation_information_says_so() -> None:
+    report = registration_report(_registration(), [EIK_NOW])
+    assert report["key_rotation"] == {
+        "present": False,
+        "length": 0,
+        "parsed": None,
+        "rotation_needed": None,
+        "rotated_keys": [],
+    }
+    assert report["is_shared"] is False
+    assert report["encrypted_with_shared_secret"] is False
+    assert report["previous_key_date"] is None
+    assert report["first_secrets_creation_date"] is None
+
+
+def test_rotated_keys_are_reported_by_length_and_date_only() -> None:
+    rotation = DeviceUpdate_pb2.DeviceRegistration.KeyRotationInformation()
+    rotation.keyRotationNeeded = True
+    first = rotation.rotatedEIKs.add()
+    first.encryptedEIK = BLOB_OLD
+    first.creationDate.seconds = PAIR_OLD
+    first.rotationRequestDate.seconds = PAIR_NOW
+    rotation.rotatedEIKs.add().encryptedEIK = b"\x09" * 48
+
+    registration = _registration()
+    registration.keyRotationInformation = rotation.SerializeToString()
+    registration.firstSecretsCreationDate = _time(PAIR_OLD)
+    registration.encryptedUserSecrets.previousEikDate = _time(PAIR_OLD)
+    registration.encryptedUserSecrets.encryptedWithSharedSecret = True
+    registration.isShared = True
+
+    report = registration_report(registration, [EIK_NOW])
+    assert report["key_rotation"] == {
+        "present": True,
+        "length": len(registration.keyRotationInformation),
+        "parsed": True,
+        "rotation_needed": True,
+        "rotated_keys": [
+            {
+                "encrypted_key_length": 60,
+                "creation_date": "2025-05-01",
+                "rotation_request_date": "2026-11-16",
+            },
+            {
+                "encrypted_key_length": 48,
+                "creation_date": None,
+                "rotation_request_date": None,
+            },
+        ],
+    }
+    assert report["previous_key_date"] == "2025-05-01"
+    assert report["first_secrets_creation_date"] == "2025-05-01"
+    assert report["is_shared"] is True
+    assert report["encrypted_with_shared_secret"] is True
+    text = json.dumps(report)
+    for form in _secret_forms(BLOB_OLD, EIK_NOW):
+        assert form not in text
+
+
+def test_rotation_information_that_does_not_parse_is_not_guessed_at() -> None:
+    registration = _registration()
+    # A length-delimited field that announces more bytes than follow.
+    registration.keyRotationInformation = b"\x12\x7f\x01"
+    with pytest.raises(DecodeError):
+        DeviceUpdate_pb2.DeviceRegistration.KeyRotationInformation().ParseFromString(
+            registration.keyRotationInformation
+        )
+    report = registration_report(registration, [EIK_NOW])["key_rotation"]
+    assert report == {
+        "present": True,
+        "length": 3,
+        "parsed": False,
+        "rotation_needed": None,
+        "rotated_keys": [],
+    }
+
+
+def test_a_date_field_that_is_no_time_message_gives_no_date() -> None:
+    registration = _registration()
+    registration.firstSecretsCreationDate = b"\x0a\x7f"
+    report = registration_report(registration, [EIK_NOW])
+    assert report["first_secrets_creation_date"] is None
+
+
+# ---------------------------------------------------------------------------
+# The whole check
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sources_that_agree_are_reported_consistent() -> None:
+    row = _row(encrypted_account_key=ACCOUNT_KEY)
+    coordinator = _coordinator(
+        cache={
+            CANONICAL_ID: _row(
+                key=EIK_NOW,
+                encrypted_account_key=ACCOUNT_KEY,
+                is_own_report=True,
+                last_seen=PAIR_NOW + 3600,
+            )
+        },
+        live=[row],
+        last=[dict(row)],
+    )
+    report = await _check(coordinator)
+
+    assert report["refresh"] is False
+    assert "registration" not in report
+    assert "fresh_error" not in report
+    assert set(report["sources"]) == {SOURCE_CACHE, SOURCE_LIVE, SOURCE_LAST}
+    assert report["consistent"] == {
+        "identity_key": True,
+        "encrypted_identity_key": True,
+        "encrypted_account_key": True,
+        "pair_date": True,
+        "secrets_creation_date": None,
+    }
+    expected = fingerprint(EIK_NOW)
+    assert report["resolver"] == {
+        "identity_keys": [expected],
+        "pair_date": "2026-11-16",
+        "secrets_creation_date": "2026-11-16",
+    }
+    cache = report["sources"][SOURCE_CACHE]
+    assert cache["identity_keys"] == [expected]
+    assert cache["decrypts_to"] == [expected]
+    assert cache["encrypted_identity_key"] == {
+        "length": 60,
+        "fingerprint": fingerprint(BLOB_NOW),
+    }
+    assert cache["owner_key_version"] == 3
+    assert cache["pair_date"] == "2026-11-16"
+    assert cache["resolver_key_found"] is True
+    assert cache["plaintext_matches_encrypted"] is True
+    assert cache["newest_report"] == {"own_report": True, "date": "2026-11-16"}
+    live = report["sources"][SOURCE_LIVE]
+    assert live["identity_keys"] == []
+    assert live["decrypts_to"] == [expected]
+    assert live["plaintext_matches_encrypted"] is None
+    assert "newest_report" not in live
+
+
+@pytest.mark.asyncio
+async def test_a_cached_key_of_an_earlier_registration_is_visible() -> None:
+    """The suspicion the check was built for.
+
+    The cache still carries the plaintext key and the pairing date of the
+    registration before a new provisioning, the device list the new ones.
+    The resolver reads the cache first and so works with the old key.
+    """
+    coordinator = _coordinator(
+        cache={CANONICAL_ID: _row(key=EIK_OLD, blob=BLOB_NOW, pair_date=PAIR_OLD)},
+        live=[_row()],
+    )
+    report = await _check(coordinator, resolver=[_identity(EIK_OLD, PAIR_OLD)])
+
+    cache = report["sources"][SOURCE_CACHE]
+    live = report["sources"][SOURCE_LIVE]
+    assert cache["identity_keys"] == [fingerprint(EIK_OLD)]
+    assert cache["decrypts_to"] == [fingerprint(EIK_NOW)]
+    assert cache["plaintext_matches_encrypted"] is False
+    assert cache["resolver_key_found"] is True
+    assert live["resolver_key_found"] is False
+    assert report["sources"][SOURCE_LAST] == {"present": False}
+    assert report["resolver"]["pair_date"] == "2025-05-01"
+    assert report["consistent"]["identity_key"] is False
+    assert report["consistent"]["encrypted_identity_key"] is True
+    assert report["consistent"]["pair_date"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_record_is_found_under_each_id_the_coordinator_uses() -> None:
+    for key in (CANONICAL_ID, "device-1", REGISTRY_ID):
+        report = await _check(_coordinator(cache={key: _row(key=EIK_NOW)}))
+        assert report["sources"][SOURCE_CACHE]["present"] is True, key
+    report = await _check(_coordinator(cache={"device-2": _row(key=EIK_NOW)}))
+    assert report["sources"][SOURCE_CACHE] == {"present": False}
+
+
+@pytest.mark.asyncio
+async def test_no_resolver_key_leaves_the_comparison_open() -> None:
+    report = await _check(_coordinator(live=[_row()]), resolver=[])
+    assert report["resolver"] == {
+        "identity_keys": [],
+        "pair_date": None,
+        "secrets_creation_date": None,
+    }
+    assert report["sources"][SOURCE_LIVE]["resolver_key_found"] is None
+    assert report["consistent"]["identity_key"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_decryption_is_named_by_its_class_only() -> None:
+    decrypt = _Decrypt()
+    decrypt.error = RuntimeError(f"owner key {EIK_NOW.hex()} rejected")
+    report = await _check(_coordinator(live=[_row()]), decrypt=decrypt)
+    live = report["sources"][SOURCE_LIVE]
+    assert live["decrypt_error"] == "RuntimeError"
+    assert live["decrypts_to"] == []
+    assert EIK_NOW.hex() not in json.dumps(report)
+
+
+@pytest.mark.asyncio
+async def test_the_decryption_gets_the_blob_and_its_owner_key_version() -> None:
+    decrypt = _Decrypt()
+    await _check(_coordinator(live=[_row()], last=[_row(blob=None)]), decrypt=decrypt)
+    assert decrypt.calls == [(BLOB_NOW, 3)]
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_adds_the_fresh_registration() -> None:
+    fetched: list[int] = []
+
+    async def _fetch() -> Any:
+        fetched.append(1)
+        return _device_list(_registration())
+
+    coordinator = _coordinator(cache={CANONICAL_ID: _row(key=EIK_NOW)}, live=[_row()])
+    report = await _check(coordinator, fetch=_fetch)
+
+    assert fetched == [1]
+    assert report["refresh"] is True
+    assert report["fresh_error"] is None
+    fresh = report["sources"][SOURCE_FRESH]
+    assert fresh["present"] is True
+    assert fresh["identity_keys"] == []
+    assert fresh["decrypts_to"] == [fingerprint(EIK_NOW)]
+    assert fresh["pair_date"] == "2026-11-16"
+    assert fresh["secrets_creation_date"] == "2026-11-16"
+    assert fresh["resolver_key_found"] is True
+    assert report["registration"]["derived_keys"]["ring_key"]["matches"] is True
+    assert report["consistent"]["identity_key"] is True
+    assert report["consistent"]["encrypted_identity_key"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_shows_a_registration_the_records_do_not_have_yet() -> None:
+    async def _fetch() -> Any:
+        return _device_list(_registration(blob=BLOB_NOW, key=EIK_NOW))
+
+    coordinator = _coordinator(
+        cache={CANONICAL_ID: _row(key=EIK_OLD, blob=BLOB_OLD, pair_date=PAIR_OLD)},
+        live=[_row(blob=BLOB_OLD, pair_date=PAIR_OLD)],
+    )
+    report = await _check(
+        coordinator, resolver=[_identity(EIK_OLD, PAIR_OLD)], fetch=_fetch
+    )
+    assert report["sources"][SOURCE_CACHE]["plaintext_matches_encrypted"] is True
+    assert report["sources"][SOURCE_FRESH]["resolver_key_found"] is False
+    assert report["consistent"] == {
+        "identity_key": False,
+        "encrypted_identity_key": False,
+        "encrypted_account_key": None,
+        "pair_date": False,
+        "secrets_creation_date": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_fails_reports_the_class_and_keeps_the_rest() -> None:
+    async def _fetch() -> Any:
+        raise ConnectionError("https://example.invalid/token=abc")
+
+    report = await _check(_coordinator(live=[_row()]), fetch=_fetch)
+    assert report["fresh_error"] == "ConnectionError"
+    assert report["registration"] is None
+    assert report["sources"][SOURCE_FRESH] == {"present": False}
+    assert report["sources"][SOURCE_LIVE]["decrypts_to"] == [fingerprint(EIK_NOW)]
+    assert "example.invalid" not in json.dumps(report)
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_names_a_device_the_list_does_not_carry() -> None:
+    async def _not_listed() -> Any:
+        return _device_list(_registration(), canonical_id="device-2")
+
+    async def _no_registration() -> Any:
+        return _device_list(None)
+
+    report = await _check(_coordinator(), fetch=_not_listed)
+    assert report["fresh_error"] == FRESH_NOT_LISTED
+    assert report["registration"] is None
+    report = await _check(_coordinator(), fetch=_no_registration)
+    assert report["fresh_error"] == FRESH_NO_REGISTRATION
+    assert report["sources"][SOURCE_FRESH] == {"present": False}
+
+
+@pytest.mark.asyncio
+async def test_the_report_carries_no_key_and_is_plain_data() -> None:
+    """Truth values, counts, dates and fingerprints; nothing else."""
+
+    async def _fetch() -> Any:
+        registration = _registration()
+        rotation = DeviceUpdate_pb2.DeviceRegistration.KeyRotationInformation()
+        rotation.rotatedEIKs.add().encryptedEIK = BLOB_OLD
+        registration.keyRotationInformation = rotation.SerializeToString()
+        return _device_list(registration)
+
+    coordinator = _coordinator(
+        cache={
+            CANONICAL_ID: _row(
+                key=EIK_OLD,
+                identity_key_candidates=[EIK_OLD, EIK_NOW],
+                encrypted_account_key=ACCOUNT_KEY,
+                name="a tracker name",
+            )
+        },
+        live=[_row(encrypted_account_key=ACCOUNT_KEY)],
+    )
+    report = await _check(coordinator, fetch=_fetch)
+
+    text = json.dumps(report)  # Serialisable as a service response.
+    secrets = _secret_forms(EIK_NOW, EIK_OLD, BLOB_NOW, BLOB_OLD, ACCOUNT_KEY)
+    for suffix in (0x01, 0x02, 0x03):
+        secrets += _secret_forms(calculate_truncated_sha256(EIK_NOW, suffix))
+    for form in secrets:
+        assert form not in text
+    assert "a tracker name" not in text
+    assert CANONICAL_ID not in text
+    assert REGISTRY_ID not in text
+
+    def _leaves(value: Any) -> list[Any]:
+        if isinstance(value, dict):
+            return [leaf for item in value.values() for leaf in _leaves(item)]
+        if isinstance(value, list):
+            return [leaf for item in value for leaf in _leaves(item)]
+        return [value]
+
+    for leaf in _leaves(report):
+        assert leaf is None or isinstance(leaf, (bool, int, str)), leaf
+        if isinstance(leaf, str):
+            # A fingerprint, a date or a class name: never long enough for a key.
+            assert len(leaf) <= 32, leaf
+
+
+# ---------------------------------------------------------------------------
+# The two functions that reach outside
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_decrypt_adapter_runs_the_regular_identity_key_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[Any, Any, Any]] = []
+
+    async def _retrieve(
+        registration: Any, *, cache: Any, device_id: Any
+    ) -> list[bytes]:
+        seen.append((registration, cache, device_id))
+        return [EIK_NOW]
+
+    monkeypatch.setattr(key_check, "async_retrieve_identity_key", _retrieve)
+    cache = object()
+    keys = await key_check.async_decrypt_identity_key(
+        BLOB_NOW, 3, cache=cache, canonical_id=CANONICAL_ID
+    )
+    assert keys == [EIK_NOW]
+    registration, used_cache, device_id = seen[0]
+    assert registration.encryptedUserSecrets.encryptedIdentityKey == BLOB_NOW
+    assert registration.encryptedUserSecrets.ownerKeyVersion == 3
+    assert used_cache is cache
+    assert device_id == "device-1"
+
+    await key_check.async_decrypt_identity_key(
+        BLOB_NOW, None, cache=cache, canonical_id="device-1"
+    )
+    assert seen[1][0].encryptedUserSecrets.ownerKeyVersion == 0
+
+
+@pytest.mark.asyncio
+async def test_the_fetch_adapter_parses_the_list_and_hands_it_to_nobody(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    payload = _device_list(_registration()).SerializeToString().hex()
+
+    async def _request(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return payload
+
+    monkeypatch.setattr(key_check, "async_request_device_list", _request)
+    session, cache = object(), object()
+    device_list = await key_check.async_fetch_device_list(session=session, cache=cache)
+    assert calls == [{"session": session, "cache": cache}]
+    assert find_device(device_list, CANONICAL_ID) is not None

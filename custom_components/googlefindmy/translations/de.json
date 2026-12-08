@@ -514,6 +514,20 @@
         }
       }
     },
+    "check_device_keys": {
+      "name": "Geräteschlüssel prüfen",
+      "description": "Vergleicht das Schlüsselmaterial zu einem Tracker: was die Integration im Speicher hält, was die letzte Geräteliste enthielt und, auf Wunsch, was Google gerade jetzt führt. Bei einem Tracker, der per Bluetooth gehört, aber nie zugeordnet wird, zeigt das, ob der für die Zuordnung verwendete Identitätsschlüssel der ist, den Google gespeichert hat. Die Antwort enthält Wahrheitswerte, Anzahlen, Daten und vierstellige Fingerabdrücke, nie einen Schlüssel. Es wird nur gelesen: Nichts geht an den Tracker, und keine Gerätedaten werden gespeichert; nur für Administratoren.",
+      "fields": {
+        "device_id": {
+          "name": "Gerät",
+          "description": "Wähle ein Gerät aus (oder übergib eine kanonische ID über die Entwicklerwerkzeuge)."
+        },
+        "refresh": {
+          "name": "Geräteliste abrufen (optional)",
+          "description": "Ruft für diese Prüfung zusätzlich die Geräteliste bei Google ab und vergleicht die darin enthaltene Registrierung. Eine Anfrage, wie sie auch eine normale Aktualisierung sendet; die Antwort wird nur für das Ergebnis verwendet."
+        }
+      }
+    },
     "trigger_device_refresh": {
       "name": "Geräteaktualisierung auslösen",
       "description": "Fordert sofort eine Datenaktualisierung für das Google-Konto des gewählten Google-Find-My-Buttons an.",
