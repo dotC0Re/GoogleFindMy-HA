@@ -33,7 +33,17 @@ pairing date resolve. Current hypothesis, not measured: such a tracker keeps
 counting across a new provisioning, so its clock runs ahead of the pairing
 date by its age. The second commit searches there.
 
-What the branch adds (three commits on top of `main`, see `COMMITS` below):
+Third live test (2026-12-08, second commit, search of the whole counter):
+`match` for one tracker that was provisioned anew shortly before. Its
+counter stands about 28 400 days (78 years) ahead of `now - pair_date`,
+far more than its age, so the hypothesis above does not hold for it; why
+the counter stands there is not known. The identity key is the right one.
+The search needed 2 397 058 windows and 35 minutes. With the stored anchor
+the tracker is attributed over Bluetooth again (confirmed the same day).
+The fourth commit lets the next search start at the stored anchors and at
+a counter given with the call.
+
+What the branch adds (four commits on top of `main`, see `COMMITS` below):
 
 * Action `googlefindmy.recover_beacon_clock` (administrators only, returns a
   response, sends nothing). It compares the advertisements that matched no
@@ -65,6 +75,14 @@ What the branch adds (three commits on top of `main`, see `COMMITS` below):
   key yields, and describes `keyRotationInformation` by counts, lengths and
   dates. The response holds truth values, counts, dates and four-character
   fingerprints, never a key. Documentation: `docs/FMDN.md` section S14.
+* Further places to start a search (fourth commit): `counter_hint`, a
+  counter given with the call, and the counter each of the 8 clock anchors
+  learned last yields for now. Each is searched `ahead_days` to either
+  side; stretches that touch are joined and divided, no counter is tried
+  twice, and the walks take turns, so a search that runs out of time has
+  covered the same width around every centre. The response lists the
+  centres (`centres`) and names the one a match was found from
+  (`centre_source`).
 
 State:
 
@@ -77,6 +95,8 @@ State:
 | Pushed to `origin` | Done |
 | Second live test | Done 2026-12-08: `no_match` over the default reach |
 | Key material check | Done 2026-12-08 (third commit); live call open |
+| Third live test | Done 2026-12-08: `match` by a search of the whole counter; attribution over Bluetooth confirmed |
+| Search at a hint and at stored anchors | Done 2026-12-08 (fourth commit); live call open |
 | Pull request to `upstream` | Open; only after a successful live test and explicit approval |
 
 COMMITS:
@@ -84,6 +104,7 @@ COMMITS:
 * `210205c791ca9f2c48db3ff93844cf11106e385c` (`feat(eid_resolver): recover a tracker's shifted beacon clock`)
 * `0021f737691233e508fe13b737ab2411aec14aae` (`feat(eid_resolver): search a beacon clock ahead and verify the search`)
 * `b8d25585ec4d7147fc8d01c5a1e56386ffeb1d3d` (`feat(services): add a read-only check of a tracker's key material`)
+* `8f9731688210a88618461994e89ff6ad1e3e39f4` (`feat(eid_resolver): start a beacon clock search at a hint and at stored anchors`)
 
 Local check results for the second commit (2026-12-08, Python 3.14.10, Home
 Assistant 2026.10.4 from `poetry.lock`):
@@ -104,9 +125,20 @@ Local check results for the third commit (2026-12-08, same environment):
 | `python -m ruff check .` and `ruff format --check .` | clean |
 | codespell, bandit, translation sync and placeholder check | passed |
 
+Local check results for the fourth commit (2026-12-08, same environment):
+
+| Check | Result |
+|:--|:--|
+| `python -m pytest --cov -q` | 14725 passed, 31 skipped; total coverage 87.84 % (floor 80 %) |
+| `python -m mypy --strict --install-types --non-interactive custom_components/googlefindmy tests script` | no issues in 782 source files |
+| `python -m ruff check .` and `ruff format --check .` | clean |
+| codespell, bandit, translation sync and placeholder check | passed |
+
 Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`,
 and for the key check a live call (whether the device list returns the
-derived keys and field 29 for a given tracker is not measured).
+derived keys and field 29 for a given tracker is not measured), and for the
+fourth commit a live call (whether further trackers stand near the counter
+of the first is not measured).
 
 ## Decisions
 
@@ -117,6 +149,7 @@ derived keys and field 29 for a given tracker is not measured).
 | 2026-12-07 | Search range is `now - pair_date + 1 day` down to 0. | Covers a clock that resumed at a saved value, one that restarted at 0, and one that runs somewhat fast. Superseded 2026-12-08. |
 | 2026-12-08 | Search nearest to the expectation first, down to 0 and three years ahead by default; reach and time budget are options. | The first live test found nothing behind; a clock that keeps counting across a new provisioning lies ahead. Three years are about 92 000 windows, about a minute on the live host. |
 | 2026-12-08 | The search thread sleeps briefly every 2 ms of work. | A search may now run for an hour; without the pauses every event loop wake-up waits about 5 ms for the interpreter lock (measured), with them 0.4 ms, for 13 % of the search rate. |
+| 2026-12-08 | A search also starts at a counter hint and at the stored anchors carried forward to now, each with the reach of the call to either side; the stretches are bounded and take turns. | One clock was found 78 years ahead, which only a search of the whole counter reaches. A single range up to the farthest centre would make every search that finds nothing walk most of the counter. |
 | 2026-12-07 | The anchor is stored in a file of its own, not in the lock file. | A lock expires after 90 minutes without a sighting; the anchor must outlive that, and an older release finds its lock file unchanged. |
 | 2026-12-07 | Live switch by replacing the files of `custom_components/googlefindmy` in place, keeping the config entry. | Unique ids and device identifiers contain the config entry id; a new entry would create new entities and devices and need a new Google login. |
 
