@@ -17,7 +17,14 @@ import math
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -44,11 +51,15 @@ from .coordinator.helpers.identity import normalize_component_count
 from .eid_clock_recovery import (
     RESULT_MATCH,
     RESULT_NO_TARGETS,
-    SEARCH_AHEAD_S,
+    SEARCH_AHEAD_DEFAULT_DAYS,
+    SEARCH_TIME_BUDGET_S,
     ClockAnchor,
     ClockSearchResult,
-    UnresolvedEidBuffer,
+    HeardEid,
+    HeardEidBuffer,
     anchor_epoch,
+    build_search_keys,
+    counter_zero_date,
     search_clock_counter,
 )
 from .FMDNCrypto._lazy_crypto import get_aesgcm_class, get_invalid_tag_exception
@@ -328,6 +339,16 @@ CLOCK_RECOVERY_NO_PAIR_DATE = "no_pair_date"
 
 # Largest ``listen_seconds`` a recovery accepts; the service schema uses it.
 CLOCK_RECOVERY_MAX_LISTEN_S = 600
+
+# A recovery report lists at most this many heard advertisements, strongest
+# signal first. Enough to see whether a tracker held next to a scanner was
+# heard at all; the rest only lengthens the response.
+CLOCK_RECOVERY_REPORT_HEARD = 20
+
+# Where a heard advertisement came from (``source`` in a recovery report).
+HEARD_UNRESOLVED = "unresolved"
+HEARD_MATCHED = "matched"
+HEARD_MATCHED_THIS_DEVICE = "matched_this_device"
 
 # A counter within one rotation period of the expectation is what the rotation
 # jitter alone produces; only a larger distance is reported as a shifted clock.
@@ -740,6 +761,7 @@ class GoogleFindMyEIDResolverProtocol(Protocol):  # pylint: disable=unnecessary-
         *,
         ble_address: str | None = None,
         observed_at: float | None = None,
+        rssi: int | None = None,
     ) -> EIDMatch | None:
         """Resolve EID bytes to a matching device identity.
 
@@ -754,6 +776,9 @@ class GoogleFindMyEIDResolverProtocol(Protocol):  # pylint: disable=unnecessary-
                 advertisement time rather than the processing time, which
                 matters when Home Assistant replays its advertisement
                 history on reload or restart. When omitted, *now* is used.
+            rssi: Optional signal strength of the advertisement in dBm. It is
+                only kept, in memory, for the report of a beacon clock
+                recovery; resolution does not depend on it.
 
         Returns:
             EIDMatch with device identity info, or None if no match found.
@@ -769,6 +794,7 @@ class GoogleFindMyEIDResolverProtocol(Protocol):  # pylint: disable=unnecessary-
         *,
         ble_address: str | None = None,
         observed_at: float | None = None,
+        rssi: int | None = None,
     ) -> list[EIDMatch]:
         """Resolve EID bytes to all matching device identities.
 
@@ -781,6 +807,7 @@ class GoogleFindMyEIDResolverProtocol(Protocol):  # pylint: disable=unnecessary-
                 When provided, stored for future direct GATT connections.
             observed_at: Optional advertisement time on the
                 :func:`time.monotonic` clock; see :meth:`resolve_eid`.
+            rssi: Optional signal strength in dBm; see :meth:`resolve_eid`.
 
         Returns:
             List of EIDMatch entries for all accounts that share this device.
@@ -1619,15 +1646,18 @@ class GoogleFindMyEIDResolver:
     # skips. Declared as a slots-backed dataclass field; stubs that bypass
     # __init__ get it seeded by _ensure_cache_defaults under its hasattr guard.
     _last_build_signature: str | None = field(init=False, default=None)
-    # Beacon clock recovery (eid_clock_recovery.py). The buffer of unresolved
-    # EIDs lives in memory only: they may belong to foreign trackers. The
+    # Beacon clock recovery (eid_clock_recovery.py). The buffers of heard
+    # EIDs live in memory only: the unresolved ones may belong to foreign
+    # trackers, the matched ones exist for a cross-check of the search. The
     # anchors are persisted in ``_anchor_store`` and keyed by registry id.
-    _unresolved_eids: UnresolvedEidBuffer = field(
-        init=False, default_factory=UnresolvedEidBuffer
-    )
+    _unresolved_eids: HeardEidBuffer = field(init=False, default_factory=HeardEidBuffer)
+    _matched_eids: HeardEidBuffer = field(init=False, default_factory=HeardEidBuffer)
     _clock_anchors: dict[str, ClockAnchor] = field(init=False, default_factory=dict)
     _anchor_store: Store[list[dict[str, Any]] | None] = field(init=False)
     _clock_search_lock: asyncio.Lock = field(init=False, default_factory=asyncio.Lock)
+    # Stop flag of the search that is running, ``None`` otherwise; ``stop()``
+    # sets it so that a search does not outlive the resolver.
+    _clock_search_stop: threading.Event | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
         """Set up caches and schedule the first rotation-aligned refresh."""
@@ -1718,7 +1748,11 @@ class GoogleFindMyEIDResolver:
             self._last_build_signature = None
         # Beacon clock recovery state, same guard.
         if not hasattr(self, "_unresolved_eids"):
-            self._unresolved_eids = UnresolvedEidBuffer()
+            self._unresolved_eids = HeardEidBuffer()
+        if not hasattr(self, "_matched_eids"):
+            self._matched_eids = HeardEidBuffer()
+        if not hasattr(self, "_clock_search_stop"):
+            self._clock_search_stop = None
         if not hasattr(self, "_clock_anchors"):
             self._clock_anchors = {}
         if not hasattr(self, "_clock_search_lock"):
@@ -2268,8 +2302,14 @@ class GoogleFindMyEIDResolver:
         An anchor describes the clock of one provisioning under one identity
         key. It is dropped, and the drop persisted, when the device now
         reports another pairing date (provisioned again, so the clock started
-        anew) or carries another identity key (other EIDs altogether). A
-        pairing date that is missing now is not a change: the anchor stays.
+        anew). A pairing date that is missing now is not a change: the anchor
+        stays.
+
+        A device can carry several candidate identity keys, one work item
+        each. The anchor belongs to the key it was learned under: for any
+        other key this returns ``None`` and leaves the anchor alone. Whether
+        the device has lost that key altogether is decided once all its work
+        items are known (``_drop_anchors_of_replaced_keys``).
 
         Runs on the event loop (``_prepare_work_item``); the window
         computation in the executor only sees the returned value.
@@ -2281,20 +2321,39 @@ class GoogleFindMyEIDResolver:
             return None
 
         pair_date = _plain_positive_int(getattr(identity, "pair_date", None))
-        reason: str | None = None
-        if anchor.key_fingerprint != _anchor_fingerprint(key_bytes):
-            reason = "identity key changed"
-        elif (
+        if (
             pair_date is not None
             and anchor.pair_date is not None
             and pair_date != anchor.pair_date
         ):
-            reason = "pairing date changed"
-        if reason is None:
-            return anchor.epoch
+            self._drop_clock_anchor(identity.registry_id, reason="pairing date changed")
+            return None
+        if anchor.key_fingerprint != _anchor_fingerprint(key_bytes):
+            return None
+        return anchor.epoch
 
-        self._drop_clock_anchor(identity.registry_id, reason=reason)
-        return None
+    def _drop_anchors_of_replaced_keys(self, work_items: Iterable[WorkItem]) -> None:
+        """Drop the anchors whose identity key their device no longer carries.
+
+        Another key yields other EIDs altogether, so the anchor says nothing
+        about it. Judged per device over all its work items, because one of
+        several candidate keys not matching the anchor is the normal case. A
+        device without a work item in this refresh keeps its anchor: its key
+        may not decrypt for a moment.
+        """
+        # getattr: test doubles built via ``__new__`` skip field defaults.
+        anchors: dict[str, ClockAnchor] | None = getattr(self, "_clock_anchors", None)
+        if not anchors:
+            return
+        fingerprints: dict[str, set[str]] = {}
+        for item in work_items:
+            if item.registry_id in anchors:
+                fingerprints.setdefault(item.registry_id, set()).add(
+                    _anchor_fingerprint(item.key_bytes)
+                )
+        for registry_id, carried in fingerprints.items():
+            if anchors[registry_id].key_fingerprint not in carried:
+                self._drop_clock_anchor(registry_id, reason="identity key changed")
 
     def _drop_clock_anchor(self, registry_id: str, *, reason: str) -> bool:
         """Forget the clock anchor of a device and persist that; ``True`` if one existed."""
@@ -2349,6 +2408,7 @@ class GoogleFindMyEIDResolver:
             work_item = self._prepare_work_item(identity, now_unix=now_unix)
             if work_item is not None:
                 items.append(work_item)
+        self._drop_anchors_of_replaced_keys(items)
         return items
 
     def _compute_time_windows(
@@ -2555,21 +2615,28 @@ class GoogleFindMyEIDResolver:
                     params.min_unix_window, 3 + drift_windows + tz_windows
                 )
             else:
-                raw_anchor = (
-                    clock_anchor_epoch
-                    if basis == CLOCK_ANCHOR_TIME_BASIS
-                    else getattr(work_item.identity, basis, None)
-                )
-                anchor_value = _normalize_counter_candidate(raw_anchor, basis=basis)
-                if anchor_value is None:
-                    _LOGGER.debug(
-                        "Skipping basis %s for %s: raw_anchor=%s (normalized=None)",
-                        basis,
-                        work_item.registry_id,
-                        raw_anchor,
-                    )
-                    continue
-                candidate_value = now_unix - anchor_value
+                if basis == CLOCK_ANCHOR_TIME_BASIS and isinstance(
+                    clock_anchor_epoch, int
+                ):
+                    # A learned epoch is computed, not reported by a device,
+                    # so the checks for reported dates do not apply: for a
+                    # counter above the Unix time it lies before 1970. The
+                    # counter is 32 bits wide and wraps like the tracker's.
+                    candidate_value = (
+                        now_unix - clock_anchor_epoch
+                    ) & FHNA_COUNTER_MASK
+                else:
+                    raw_anchor = getattr(work_item.identity, basis, None)
+                    anchor_value = _normalize_counter_candidate(raw_anchor, basis=basis)
+                    if anchor_value is None:
+                        _LOGGER.debug(
+                            "Skipping basis %s for %s: raw_anchor=%s (normalized=None)",
+                            basis,
+                            work_item.registry_id,
+                            raw_anchor,
+                        )
+                        continue
+                    candidate_value = now_unix - anchor_value
                 reference_ts = candidate_value
 
                 safety_buffer = 2
@@ -4085,8 +4152,12 @@ class GoogleFindMyEIDResolver:
             _withhold_if_static(raw_prefix, metadata),
         )
 
-    def _resolve_eid_internal(  # noqa: PLR0911, PLR0912
-        self, eid_bytes: bytes, *, clock: ObservationClock | None = None
+    def _resolve_eid_internal(  # noqa: PLR0911, PLR0912, PLR0915
+        self,
+        eid_bytes: bytes,
+        *,
+        clock: ObservationClock | None = None,
+        rssi: int | None = None,
     ) -> tuple[list[EIDMatch], bytes | None, int | None]:
         """Internal EID resolution returning all matches.
 
@@ -4095,6 +4166,8 @@ class GoogleFindMyEIDResolver:
             clock: Observation time of the advertisement, derived once by
                 the public entry point. Direct callers may omit it, in which
                 case the observation is dated *now*.
+            rssi: Signal strength of the advertisement in dBm, if the caller
+                knows it; kept with the heard EID for a beacon clock recovery.
 
         Returns:
             Tuple of (matches, matched_candidate, observed_frame).
@@ -4195,6 +4268,17 @@ class GoogleFindMyEIDResolver:
                     uwt_source=uwt_source,
                 )
 
+            # For the cross-check of a beacon clock recovery: the EID is a
+            # known one now, with the devices it was attributed to.
+            self._unresolved_eids.discard(candidate.eid)
+            self._matched_eids.note(
+                candidate.eid,
+                clock.wall,
+                rssi=rssi,
+                frame_length=len(raw),
+                device_ids=tuple(match.device_id for match in matches),
+            )
+
             return matches, candidate.eid, candidate.frame_type
 
         # =================================================================
@@ -4223,7 +4307,9 @@ class GoogleFindMyEIDResolver:
         # sliding-window slice is a search position, not an EID.
         for candidate in candidates:
             if candidate.layout != "window":
-                self._unresolved_eids.note(candidate.eid, clock.wall)
+                self._unresolved_eids.note(
+                    candidate.eid, clock.wall, rssi=rssi, frame_length=len(raw)
+                )
 
         # Log MISS with rate limiting for heuristic failures
         max_prefixes = 8
@@ -4976,6 +5062,7 @@ class GoogleFindMyEIDResolver:
         *,
         ble_address: str | None = None,
         observed_at: float | None = None,
+        rssi: int | None = None,
     ) -> EIDMatch | None:
         """Resolve a scanned payload to a Home Assistant device registry ID.
 
@@ -4999,9 +5086,15 @@ class GoogleFindMyEIDResolver:
                 across restarts, so without this parameter a replayed
                 advertisement of up to 15 minutes age would count as seen
                 *now*. Omitting it keeps the old behaviour.
+            rssi: Optional signal strength of the advertisement in dBm. Kept
+                in memory with the heard EID and shown, without the EID, in
+                the report of a beacon clock recovery
+                (:meth:`async_recover_beacon_clock`); nothing else uses it.
         """
         clock = _observation_clock(observed_at)
-        matches, candidate, _ = self._resolve_eid_internal(eid_bytes, clock=clock)
+        matches, candidate, _ = self._resolve_eid_internal(
+            eid_bytes, clock=clock, rssi=rssi
+        )
         if not matches:
             return None
         matches = self._mark_static_matches(matches, candidate)
@@ -5016,6 +5109,7 @@ class GoogleFindMyEIDResolver:
         *,
         ble_address: str | None = None,
         observed_at: float | None = None,
+        rssi: int | None = None,
     ) -> list[EIDMatch]:
         """Resolve a scanned payload to all matching Home Assistant device registry IDs.
 
@@ -5031,9 +5125,12 @@ class GoogleFindMyEIDResolver:
                 connections (e.g. BLE ring fallback).
             observed_at: Optional advertisement time on the
                 :func:`time.monotonic` clock; see :meth:`resolve_eid`.
+            rssi: Optional signal strength in dBm; see :meth:`resolve_eid`.
         """
         clock = _observation_clock(observed_at)
-        matches, candidate, _ = self._resolve_eid_internal(eid_bytes, clock=clock)
+        matches, candidate, _ = self._resolve_eid_internal(
+            eid_bytes, clock=clock, rssi=rssi
+        )
         if matches and ble_address is not None:
             self._record_ble_scan_info(matches, ble_address, clock=clock)
         return self._mark_static_matches(matches, candidate)
@@ -5355,72 +5452,118 @@ class GoogleFindMyEIDResolver:
             curves.add(SECP256R1.name if order == P256_ORDER else SECP160R1.name)
         return curves.pop() if len(curves) == 1 else None
 
-    async def async_recover_beacon_clock(
+    async def async_recover_beacon_clock(  # noqa: PLR0913 - keyword-only options
         self,
-        identity: DeviceIdentity,
+        identities: Sequence[DeviceIdentity],
         *,
         listen_seconds: float = 0,
+        ahead_days: int = SEARCH_AHEAD_DEFAULT_DAYS,
+        time_budget_seconds: float = SEARCH_TIME_BUDGET_S,
+        min_rssi: int | None = None,
+        include_matched: bool = False,
     ) -> dict[str, Any]:
         """Search the beacon clock of one tracker and remember it on a match.
 
         For a tracker that is heard but never matched because its clock left
         the window around the pairing date (see ``eid_clock_recovery.py``).
         The EIDs that were heard and matched no device are compared with the
-        EIDs of this tracker's identity key for every rotation window from
-        one day past the expected counter down to zero. A match is stored as
-        a :class:`ClockAnchor`, the lookup table is rebuilt, and from the
-        next advertisement on the tracker resolves through the normal path,
-        which also creates its lock.
+        EIDs of this tracker's keys, rotation window by rotation window,
+        starting at the expected counter and moving away from it in both
+        directions: down to zero and up to ``ahead_days`` past the
+        expectation. A match is stored as a :class:`ClockAnchor`, the lookup
+        table is rebuilt, and from the next advertisement on the tracker
+        resolves through the normal path, which also creates its lock.
+
+        The keys are those the resolver itself would use: every candidate
+        identity key of the device, each in every EID variant, forward and
+        reversed, and for a device with several FMDN components the measured
+        component series as well.
 
         One search runs at a time; a second call returns ``busy`` at once.
         The search itself runs in an executor and stops when the caller is
-        cancelled.
+        cancelled or the resolver is stopped.
 
         Args:
-            identity: The tracker, with a usable plaintext ``identity_key``
-                (as ``_normalize_identities`` returns it).
+            identities: The identities of one tracker, one per candidate
+                identity key, each with a usable plaintext ``identity_key``
+                (as ``_normalize_identities`` returns them). Identities of
+                another device than the first are ignored.
             listen_seconds: Wait this long before the search, so that
                 advertisements heard meanwhile count as targets. Useful
                 shortly after a start, when little has been heard yet.
+            ahead_days: How far past the expected counter the search reaches.
+                The default of three years is meant for a tracker that kept
+                counting across a new provisioning;
+                ``SEARCH_AHEAD_MAX_DAYS`` covers the whole 32-bit counter.
+            time_budget_seconds: Wall-clock limit of the search.
+            min_rssi: If set, only advertisements heard at this signal
+                strength (dBm) or stronger are targets; one without a
+                reported strength is none then. Narrows the search to a
+                tracker held next to a scanner.
+            include_matched: Also take the advertisements the resolver did
+                match as targets. A cross-check of the search: for a tracker
+                that resolves normally the result must be a match with an
+                offset near zero. Such a match stores nothing.
 
         Returns:
-            A report without EIDs or key material. ``result`` is ``match``,
-            ``no_match``, ``no_targets``, ``time_budget_exhausted``,
-            ``no_eik``, ``no_pair_date`` or ``busy``; the last three carry
-            nothing else. Otherwise the report holds ``targets`` (unmatched
-            EIDs at hand), ``listen_seconds``, ``expected_basis`` and
-            ``expected_counter`` (the counter a clock running since
-            provisioning would show now). A search adds ``counters_checked``,
-            ``searched_from``, ``searched_to``, ``variants`` and
+            A report without EIDs, addresses or key material. ``result`` is
+            ``match``, ``no_match``, ``no_targets``,
+            ``time_budget_exhausted``, ``cancelled``, ``no_eik``,
+            ``no_pair_date`` or ``busy``; the last three carry nothing else.
+            Otherwise the report echoes the options and holds ``targets``
+            (EIDs searched for), ``heard_total`` and ``heard`` (up to
+            ``CLOCK_RECOVERY_REPORT_HEARD`` heard advertisements, strongest
+            first, each with ``rssi``, ``age_s``, ``frame_length``,
+            ``source`` and ``target``), ``identity_keys``,
+            ``component_series``, ``expected_basis``, ``expected_counter``
+            (the counter a clock running since provisioning would show now)
+            and ``expected_zero_date`` (the UTC date of that provisioning).
+            A search adds ``counters_checked``, ``search_centre``,
+            ``searched_lowest``, ``searched_highest``, ``variants`` and
             ``duration_s``. A match adds ``variant``, ``reversed``,
-            ``counter``, ``offset_seconds``, ``offset_rotations`` and
-            ``offset_days`` (found counter minus the expectation at the
-            sighting), ``direction`` (``behind``, ``ahead`` or
-            ``as_expected``), ``sighting_age_s``, ``anchor_stored`` and
-            ``resolvable_now`` (the matched EID is in the rebuilt lookup).
+            ``counter``, ``identity_key_index``, ``component``,
+            ``offset_seconds``, ``offset_rotations`` and ``offset_days``
+            (found counter minus the expectation at the sighting),
+            ``direction`` (``behind``, ``ahead`` or ``as_expected``),
+            ``counter_zero_date`` (the UTC date on which the found clock
+            showed zero, to compare with ``expected_zero_date``),
+            ``sighting_age_s``, ``target_source``, ``target_rssi``,
+            ``anchor_stored`` and ``resolvable_now`` (the matched EID is in
+            the lookup).
         """
         self._ensure_cache_defaults()
         if self._clock_search_lock.locked():
             return {"result": CLOCK_RECOVERY_BUSY}
         async with self._clock_search_lock:
             return await self._async_recover_beacon_clock(
-                identity, listen_seconds=listen_seconds
+                identities,
+                listen_seconds=listen_seconds,
+                ahead_days=ahead_days,
+                time_budget_seconds=time_budget_seconds,
+                min_rssi=min_rssi,
+                include_matched=include_matched,
             )
 
-    async def _async_recover_beacon_clock(
+    async def _async_recover_beacon_clock(  # noqa: PLR0911, PLR0913 - early exits
         self,
-        identity: DeviceIdentity,
+        identities: Sequence[DeviceIdentity],
         *,
         listen_seconds: float,
+        ahead_days: int,
+        time_budget_seconds: float,
+        min_rssi: int | None,
+        include_matched: bool,
     ) -> dict[str, Any]:
         """Run one recovery; ``_clock_search_lock`` is held."""
-        key_bytes = _normalize_encrypted_blob(identity.identity_key)
-        if key_bytes is None or len(key_bytes) != EIK_LENGTH:
+        identity_keys = self._distinct_identity_keys(identities)
+        if not identity_keys:
             return {"result": CLOCK_RECOVERY_NO_EIK}
+        device = identities[0]
+        registry_id = device.registry_id
 
         # The expectation the search is measured against: the counter the
         # tracker would use if its clock had run since provisioning.
-        basis, provisioned_at = self._provisioning_anchor(identity)
+        basis, provisioned_at = self._provisioning_anchor(device)
         if provisioned_at is None:
             return {"result": CLOCK_RECOVERY_NO_PAIR_DATE}
 
@@ -5430,34 +5573,52 @@ class GoogleFindMyEIDResolver:
         now_wall = time.time()
         expected_now = int(now_wall) - provisioned_at
         if expected_now <= 0:
-            # A provisioning date in the future: no counter to search below.
+            # A provisioning date in the future: no expectation to start from.
             return {"result": CLOCK_RECOVERY_NO_PAIR_DATE}
 
-        targets = self._unresolved_eids.targets(now_wall)
+        # The component series the resolver adds for this device, if any
+        # (``_prepare_work_item``); getattr: test doubles stand in.
+        trackable = getattr(device, "trackable_components", None)
+        components = MEASURED_COMPONENT_ROWS if (trackable or 0) > 1 else ()
+
+        heard = self._heard_for_clock_search(
+            now_wall, registry_id, include_matched=include_matched
+        )
+        targets = {
+            eid
+            for eid, (sighting, _source) in heard.items()
+            if min_rssi is None
+            or (sighting.rssi is not None and sighting.rssi >= min_rssi)
+        }
         report: dict[str, Any] = {
             "result": RESULT_NO_TARGETS,
             "targets": len(targets),
+            "heard_total": len(heard),
+            "heard": self._heard_report(heard, targets, now_wall),
             "listen_seconds": listen_seconds,
+            "ahead_days": ahead_days,
+            "time_budget_seconds": time_budget_seconds,
+            "min_rssi": min_rssi,
+            "include_matched": include_matched,
+            "identity_keys": len(identity_keys),
+            "component_series": len(components),
             "expected_basis": basis,
             "expected_counter": expected_now - expected_now % ROTATION_PERIOD,
+            "expected_zero_date": counter_zero_date(provisioned_at),
         }
         if not targets:
             return report
 
-        stop = threading.Event()
-        search = functools.partial(
-            search_clock_counter,
-            key_bytes,
-            frozenset(targets),
-            upper=expected_now + SEARCH_AHEAD_S,
-            stop=stop,
+        outcome = await self._async_run_clock_search(
+            functools.partial(
+                search_clock_counter,
+                build_search_keys(identity_keys, components=components),
+                frozenset(targets),
+                centre=expected_now,
+                upper=expected_now + ahead_days * 86400,
+                time_budget=time_budget_seconds,
+            )
         )
-        try:
-            outcome: ClockSearchResult = await self.hass.async_add_executor_job(search)
-        except asyncio.CancelledError:
-            # The thread cannot be cancelled; the flag ends it within a moment.
-            stop.set()
-            raise
         report.update(outcome.as_report())
 
         matched_eid = outcome.matched_eid
@@ -5466,11 +5627,12 @@ class GoogleFindMyEIDResolver:
             or matched_eid is None
             or outcome.counter is None
             or outcome.variant is None
+            or outcome.key_index is None
         ):
             _LOGGER.debug(
                 "Beacon clock search for %s ended with %s "
                 "(targets=%d counters_checked=%d duration=%.1fs)",
-                identity.registry_id,
+                registry_id,
                 outcome.result,
                 len(targets),
                 outcome.counters_checked,
@@ -5478,25 +5640,130 @@ class GoogleFindMyEIDResolver:
             )
             return report
 
+        sighting, source = heard[matched_eid]
+        report.update(
+            await self._async_apply_clock_match(
+                device,
+                key_bytes=identity_keys[outcome.key_index],
+                matched_eid=matched_eid,
+                counter=outcome.counter,
+                variant=outcome.variant,
+                sighting=sighting,
+                source=source,
+                provisioned_at=provisioned_at,
+                now_wall=now_wall,
+            )
+        )
+        # Bound to one invocation, so INFO; the registry id is class (b)
+        # (root AGENTS.md, section 5). No EID and no key in the record.
+        _LOGGER.info(
+            "Beacon clock %s for device %s: variant=%s offset=%ds (%s) "
+            "counters_checked=%d duration=%.1fs",
+            "recovered" if report["anchor_stored"] else "confirmed",
+            registry_id,
+            outcome.variant.value,
+            report["offset_seconds"],
+            report["direction"],
+            outcome.counters_checked,
+            outcome.duration_s,
+        )
+        return report
+
+    @staticmethod
+    def _distinct_identity_keys(identities: Sequence[DeviceIdentity]) -> list[bytes]:
+        """Return the usable identity keys of one device, each once, in order.
+
+        The coordinator reports one identity per candidate key. Identities of
+        another device than the first are ignored, so that a caller's mistake
+        cannot attribute one tracker's clock to another.
+        """
+        keys: list[bytes] = []
+        for identity in identities:
+            if identity.registry_id != identities[0].registry_id:
+                continue
+            key_bytes = _normalize_encrypted_blob(identity.identity_key)
+            if (
+                key_bytes is not None
+                and len(key_bytes) == EIK_LENGTH
+                and key_bytes not in keys
+            ):
+                keys.append(key_bytes)
+        return keys
+
+    async def _async_run_clock_search(
+        self, search: Callable[..., ClockSearchResult]
+    ) -> ClockSearchResult:
+        """Run ``search`` in an executor with a stop flag it honours.
+
+        The thread cannot be cancelled, so the flag is what ends it: when the
+        caller is cancelled, and when the resolver is stopped (``stop()``
+        sets the flag kept in ``_clock_search_stop``).
+        """
+        stop = threading.Event()
+        self._clock_search_stop = stop
+        try:
+            outcome: ClockSearchResult = await self.hass.async_add_executor_job(
+                functools.partial(search, stop=stop)
+            )
+        except asyncio.CancelledError:
+            stop.set()
+            raise
+        finally:
+            self._clock_search_stop = None
+        return outcome
+
+    async def _async_apply_clock_match(  # noqa: PLR0913 - the facts of one match
+        self,
+        device: DeviceIdentity,
+        *,
+        key_bytes: bytes,
+        matched_eid: bytes,
+        counter: int,
+        variant: EidVariant,
+        sighting: HeardEid,
+        source: str,
+        provisioned_at: int,
+        now_wall: float,
+    ) -> dict[str, Any]:
+        """Store what a match taught and return the match part of the report.
+
+        A match on an EID the resolver attributed to this device already is
+        the cross-check of the search: the clock is known, nothing is stored.
+        Any other match becomes the device's :class:`ClockAnchor`.
+        """
+        registry_id = device.registry_id
         # The offset is measured at the sighting, not now: the matched EID
         # may be up to 45 minutes old, and the counter belongs to that time.
-        observed_at = targets[matched_eid]
+        observed_at = sighting.observed_at
         expected_then = max(0, int(observed_at) - provisioned_at)
-        offset = outcome.counter - (expected_then - expected_then % ROTATION_PERIOD)
+        offset = counter - (expected_then - expected_then % ROTATION_PERIOD)
         if offset < -_CLOCK_OFFSET_TOLERANCE_S:
             direction = "behind"
         elif offset > _CLOCK_OFFSET_TOLERANCE_S:
             direction = "ahead"
         else:
             direction = "as_expected"
+        match_report: dict[str, Any] = {
+            "offset_seconds": offset,
+            "offset_rotations": offset // ROTATION_PERIOD,
+            "offset_days": round(offset / 86400, 2),
+            "direction": direction,
+            "counter_zero_date": counter_zero_date(anchor_epoch(observed_at, counter)),
+            "sighting_age_s": max(0, round(now_wall - observed_at)),
+            "target_source": source,
+            "target_rssi": sighting.rssi,
+        }
+        if source == HEARD_MATCHED_THIS_DEVICE:
+            match_report.update(anchor_stored=False, resolvable_now=True)
+            return match_report
 
-        self._clock_anchors[identity.registry_id] = ClockAnchor(
-            device_id=identity.registry_id,
-            epoch=anchor_epoch(observed_at, outcome.counter),
-            pair_date=_plain_positive_int(identity.pair_date),
+        self._clock_anchors[registry_id] = ClockAnchor(
+            device_id=registry_id,
+            epoch=anchor_epoch(observed_at, counter),
+            pair_date=_plain_positive_int(device.pair_date),
             key_fingerprint=_anchor_fingerprint(key_bytes),
-            variant=outcome.variant.value,
-            counter=outcome.counter,
+            variant=variant.value,
+            counter=counter,
             learned_at=int(observed_at),
         )
         self._schedule_clock_anchor_save()
@@ -5506,35 +5773,73 @@ class GoogleFindMyEIDResolver:
         # on, or the matched EID would have resolved. Left in place, its
         # basis hint would narrow the next build to that basis and keep the
         # anchor windows out of the lookup until the lock expired.
-        if self._clear_lock_state(identity.registry_id):
+        if self._clear_lock_state(registry_id):
             self._schedule_lock_save()
 
         # Rebuild the lookup so that the anchor windows exist before the
         # caller reads the report. ``resolvable_now`` is the proof that they
         # reach the EID the match was found on.
         await self.async_refresh(wait=True)
-        report.update(
-            offset_seconds=offset,
-            offset_rotations=offset // ROTATION_PERIOD,
-            offset_days=round(offset / 86400, 2),
-            direction=direction,
-            sighting_age_s=max(0, round(now_wall - observed_at)),
-            anchor_stored=True,
-            resolvable_now=matched_eid in self._lookup,
+        match_report.update(
+            anchor_stored=True, resolvable_now=matched_eid in self._lookup
         )
-        # Bound to one invocation, so INFO; the registry id is class (b)
-        # (root AGENTS.md, section 5). No EID and no key in the record.
-        _LOGGER.info(
-            "Beacon clock recovered for device %s: variant=%s offset=%ds (%s) "
-            "counters_checked=%d duration=%.1fs",
-            identity.registry_id,
-            outcome.variant.value,
-            offset,
-            direction,
-            outcome.counters_checked,
-            outcome.duration_s,
+        return match_report
+
+    def _heard_for_clock_search(
+        self, now_wall: float, registry_id: str, *, include_matched: bool
+    ) -> dict[bytes, tuple[HeardEid, str]]:
+        """Return the heard EIDs a recovery may search for, with their source.
+
+        Always the EIDs that matched no device. With ``include_matched`` also
+        those that matched, told apart by whether the match named the device
+        the recovery is for.
+        """
+        heard: dict[bytes, tuple[HeardEid, str]] = {
+            eid: (sighting, HEARD_UNRESOLVED)
+            for eid, sighting in self._unresolved_eids.targets(now_wall).items()
+        }
+        if include_matched:
+            for eid, sighting in self._matched_eids.targets(now_wall).items():
+                heard[eid] = (
+                    sighting,
+                    HEARD_MATCHED_THIS_DEVICE
+                    if registry_id in sighting.device_ids
+                    else HEARD_MATCHED,
+                )
+        return heard
+
+    @staticmethod
+    def _heard_report(
+        heard: Mapping[bytes, tuple[HeardEid, str]],
+        targets: Collection[bytes],
+        now_wall: float,
+    ) -> list[dict[str, Any]]:
+        """Describe the heard advertisements for a recovery report.
+
+        Strongest signal first, capped at ``CLOCK_RECOVERY_REPORT_HEARD``.
+        Per advertisement only what cannot identify a tracker: signal
+        strength, age, payload length, source, and whether it was a target.
+        No EID and no address (root ``AGENTS.md``, section 5: an advertisement
+        that did not resolve belongs to somebody else's tracker).
+        """
+        strongest_first = sorted(
+            heard.items(),
+            key=lambda item: (
+                item[1][0].rssi is None,
+                -(item[1][0].rssi or 0),
+                -item[1][0].observed_at,
+            ),
         )
-        return report
+        return [
+            {
+                "rssi": sighting.rssi,
+                "age_s": max(0, round(now_wall - sighting.observed_at)),
+                "frame_length": sighting.frame_length,
+                "source": source,
+                "target": eid in targets,
+            }
+            for eid, (sighting, source) in strongest_first[:CLOCK_RECOVERY_REPORT_HEARD]
+        ]
 
     @staticmethod
     def _provisioning_anchor(
@@ -5595,9 +5900,15 @@ class GoogleFindMyEIDResolver:
         self._locks.clear()
         self._persisted_locks.clear()
         # Stubs that bypass __init__ may lack the fields.
-        unresolved_eids = getattr(self, "_unresolved_eids", None)
-        if isinstance(unresolved_eids, UnresolvedEidBuffer):
-            unresolved_eids.clear()
+        for buffer_name in ("_unresolved_eids", "_matched_eids"):
+            heard_eids = getattr(self, buffer_name, None)
+            if isinstance(heard_eids, HeardEidBuffer):
+                heard_eids.clear()
+        # A search that is still running must not write into a stopped
+        # resolver; the flag ends it within a moment.
+        clock_search_stop = getattr(self, "_clock_search_stop", None)
+        if isinstance(clock_search_stop, threading.Event):
+            clock_search_stop.set()
         clock_anchors = getattr(self, "_clock_anchors", None)
         if isinstance(clock_anchors, dict):
             # In memory only: the stored anchors are read again on the next start.

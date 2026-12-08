@@ -12,6 +12,10 @@ from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 
 from custom_components.googlefindmy import const, services
+from custom_components.googlefindmy.eid_clock_recovery import (
+    SEARCH_AHEAD_MAX_DAYS,
+    SEARCH_TIME_BUDGET_MAX_S,
+)
 from custom_components.googlefindmy.eid_resolver import (
     CLOCK_RECOVERY_BUSY,
     CLOCK_RECOVERY_MAX_LISTEN_S,
@@ -33,7 +37,7 @@ class _Resolver:
         self.normalize_error: Exception | None = None
         self.normalized: list[Any] | None = None
         self.normalize_calls: list[tuple[list[Any], Any]] = []
-        self.recover_calls: list[tuple[Any, float]] = []
+        self.recover_calls: list[tuple[list[Any], dict[str, Any]]] = []
 
     async def _normalize_identities(self, items: list[Any], *, cache: Any) -> list[Any]:
         self.normalize_calls.append((items, cache))
@@ -44,9 +48,9 @@ class _Resolver:
         return [SimpleNamespace(registry_id="reg-1", identity_key=EIK)]
 
     async def async_recover_beacon_clock(
-        self, identity: Any, *, listen_seconds: float = 0
+        self, identities: list[Any], **options: Any
     ) -> dict[str, Any]:
-        self.recover_calls.append((identity, listen_seconds))
+        self.recover_calls.append((identities, options))
         return self.report
 
 
@@ -151,9 +155,100 @@ async def test_returns_the_resolver_report_for_the_selected_device(
     assert harness.resolver.normalize_calls == [
         ([harness.identities[1]], harness.cache)
     ]
-    identity, listen_seconds = harness.resolver.recover_calls[0]
-    assert identity.identity_key == EIK
-    assert listen_seconds == 0
+    identities, options = harness.resolver.recover_calls[0]
+    assert [identity.identity_key for identity in identities] == [EIK]
+    # The defaults: three years ahead, five minutes, every heard advertisement.
+    assert options == {
+        "listen_seconds": 0,
+        "ahead_days": 1095,
+        "time_budget_seconds": 300,
+        "min_rssi": None,
+        "include_matched": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_every_candidate_key_of_the_device_is_handed_over(
+    harness: _Harness,
+) -> None:
+    """A device with several identity records: all of them, none of another device."""
+    await harness.register()
+    second = SimpleNamespace(canonical_id=DEVICE_ID, identity_key=None)
+    harness.identities.append(second)
+    harness.resolver.normalized = [
+        SimpleNamespace(registry_id="reg-1", identity_key=EIK),
+        SimpleNamespace(registry_id="reg-1", identity_key=bytes(32)),
+    ]
+
+    await harness.handler(harness.call())
+
+    assert harness.resolver.normalize_calls == [
+        ([harness.identities[1], second], harness.cache)
+    ]
+    identities, _options = harness.resolver.recover_calls[0]
+    assert identities == harness.resolver.normalized
+
+
+@pytest.mark.asyncio
+async def test_search_options_are_passed_on(harness: _Harness) -> None:
+    """Reach, budget, signal floor and cross-check reach the resolver as numbers."""
+    await harness.register()
+
+    await harness.handler(
+        harness.call(
+            ahead_days="3650",
+            time_budget_seconds=3600.9,
+            min_rssi="-50",
+            include_matched=True,
+        )
+    )
+
+    _identities, options = harness.resolver.recover_calls[0]
+    assert options == {
+        "listen_seconds": 0,
+        "ahead_days": 3650,
+        "time_budget_seconds": 3600,
+        "min_rssi": -50,
+        "include_matched": True,
+    }
+    assert all(not isinstance(options[key], str) for key in options)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"ahead_days": -1},
+        {"ahead_days": SEARCH_AHEAD_MAX_DAYS + 1},
+        {"ahead_days": "far"},
+        {"time_budget_seconds": 9},
+        {"time_budget_seconds": SEARCH_TIME_BUDGET_MAX_S + 1},
+        {"min_rssi": 1},
+        {"min_rssi": -128},
+        {"include_matched": "perhaps"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_search_option_ranges_are_enforced(
+    harness: _Harness, data: dict[str, Any]
+) -> None:
+    await harness.register()
+
+    with pytest.raises(vol.Invalid):
+        harness.call(**data)
+
+
+@pytest.mark.asyncio
+async def test_the_whole_counter_is_within_the_accepted_reach(
+    harness: _Harness,
+) -> None:
+    """The largest reach the action accepts covers every 32-bit counter."""
+    await harness.register()
+
+    call = harness.call(
+        ahead_days=SEARCH_AHEAD_MAX_DAYS, time_budget_seconds=SEARCH_TIME_BUDGET_MAX_S
+    )
+
+    assert call.data["ahead_days"] * 86400 > 0xFFFFFFFF
 
 
 @pytest.mark.asyncio
@@ -183,8 +278,9 @@ async def test_listen_seconds_is_passed_as_whole_seconds(harness: _Harness) -> N
 
     await harness.handler(harness.call(listen_seconds="120.7"))
 
-    assert harness.resolver.recover_calls[0][1] == 120
-    assert isinstance(harness.resolver.recover_calls[0][1], int)
+    listen_seconds = harness.resolver.recover_calls[0][1]["listen_seconds"]
+    assert listen_seconds == 120
+    assert isinstance(listen_seconds, int)
 
 
 @pytest.mark.parametrize("listen_seconds", [-1, CLOCK_RECOVERY_MAX_LISTEN_S + 1])

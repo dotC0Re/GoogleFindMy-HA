@@ -3,9 +3,12 @@
 
 The resolver derives the EID counter of a tracker from its pairing date and
 scans a few rotation periods around that expectation. A tracker whose clock
-fell behind (a battery change: the clock continues from the last value it
-stored, or from zero if it stores none) advertises EIDs of a counter far
-outside that window and is never matched, although its identity key is right.
+runs elsewhere advertises EIDs of a counter far outside that window and is
+never matched, although its identity key is right. Two causes are known: the
+clock fell behind (a battery change: it continues from the last value it
+stored, or from zero if it stores none), or it runs ahead of the pairing date
+(a tracker that keeps counting across a new provisioning instead of starting
+at zero).
 
 The Find Hub Network Accessory Specification (v1.3, section "Recovery from
 power loss") recommends that a Provider stores its clock at least once per day
@@ -16,17 +19,20 @@ to set it, so the offset stays until the tracker is provisioned again.
 This module holds the three pieces the resolver needs for that case, all free
 of resolver state so that the search can run in an executor thread:
 
-* :class:`UnresolvedEidBuffer` remembers, in memory only, the EIDs that were
-  heard and matched no device. They are the targets of a search.
-* :func:`search_clock_counter` walks the rotation-aligned counters of one
-  identity key, newest first, and reports the counter that yields a target.
+* :class:`HeardEidBuffer` remembers, in memory only, EIDs that were heard:
+  the resolver keeps one for those that matched no device, the targets of a
+  search, and one for those that matched, for a cross-check of the search.
+* :func:`search_clock_counter` walks the rotation-aligned counters of a
+  tracker's keys, nearest to the expectation first, and reports the counter
+  that yields a target.
 * :class:`ClockAnchor` is the persisted result: the wall-clock time at which
   the tracker's counter was zero. The resolver treats it as one more anchor
   next to the pairing date.
 
 Privacy (root ``AGENTS.md``, section 5): an EID that did not resolve belongs
-to somebody else's tracker until proven otherwise. The buffer therefore never
-leaves memory, and nothing in this module logs an EID or a key.
+to somebody else's tracker until proven otherwise. The buffers therefore
+never leave memory, they keep no address, and nothing in this module logs an
+EID or a key.
 """
 
 from __future__ import annotations
@@ -34,11 +40,13 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from .FMDNCrypto.eid_generator import (
+    EIK_LENGTH,
     FHNA_COUNTER_MASK,
     LEGACY_EID_LENGTH,
     MODERN_EID_LENGTH,
@@ -46,6 +54,7 @@ from .FMDNCrypto.eid_generator import (
     EidVariant,
     _serialize_variant,
     build_table10_prf_input,
+    derive_component_key,
     prf_aes_256_ecb,
 )
 
@@ -59,18 +68,41 @@ UNRESOLVED_MAX_ENTRIES: Final = 512
 # rotation is still a target shortly after the next one.
 UNRESOLVED_MAX_AGE_S: Final = 45 * 60
 
-# How far past the expected counter a search starts. A clock cannot run ahead
-# of the pairing date by more than its drift, so one day is ample; the bulk of
-# the search lies behind the expectation.
-SEARCH_AHEAD_S: Final = 24 * 60 * 60
+# How far past the expected counter a search reaches unless the caller asks
+# for another reach. A clock that started at provisioning cannot run ahead of
+# the pairing date by more than its drift. A clock that kept counting across
+# a new provisioning is ahead by the tracker's age at that provisioning, so
+# the default reaches three years: about 92 000 rotation windows, which the
+# slower rate measured below covers in little more than a minute per identity
+# key, well inside the default time budget.
+SEARCH_AHEAD_DEFAULT_DAYS: Final = 3 * 365
 
-# Wall-clock limit of one search. At the measured rate (about 3 000 counters
-# per second for all variants, less on a loaded host) this covers decades of
-# rotation windows, so the limit is a guard, not a planning figure.
+# The reach that covers the whole 32-bit counter, whatever the expectation.
+SEARCH_AHEAD_MAX_DAYS: Final = -(-(FHNA_COUNTER_MASK + 1) // 86400)
+
+# Wall-clock limit of one search unless the caller asks for another. Measured
+# rates for 20-byte targets and one identity key: about 4 000 counters per
+# second on a desktop CPU, about 1 400 on a small virtual machine (that one
+# without the pauses below). The default covers a clock that is a few years
+# off; the whole counter (4 194 304 rotation windows) takes close to an hour
+# at the slower rate.
 SEARCH_TIME_BUDGET_S: Final = 300.0
+SEARCH_TIME_BUDGET_MAX_S: Final = 4 * 60 * 60
 
 # The stop flag and the time budget are checked once per this many counters.
 _CHECK_EVERY: Final = 256
+
+# A search is CPU-bound Python in a worker thread, so it competes with the
+# event loop for the interpreter lock, and a waiting thread only gets the lock
+# after the switch interval (5 ms by default) each time it needs it. A short
+# sleep hands the lock over at once. Measured with a loop that wakes every
+# 2 ms: a median delay of 5.2 ms per wake-up without the sleep and 0.4 ms
+# with it, for 13 % of the search rate. A search may run for an hour, so the
+# event loop comes first.
+_YIELD_AFTER_S: Final = 0.002
+_YIELD_S: Final = 0.0002
+
+_UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 # A matched counter is the start of a rotation window. The tracker's clock at
 # the sighting lies in that window or, because the rotation is delayed by 1 to
@@ -97,11 +129,34 @@ _P256_PAIRS: Final[tuple[tuple[EidVariant, EidVariant], ...]] = (
 )
 
 
-class UnresolvedEidBuffer:
-    """Bounded, in-memory record of EIDs that matched no device.
+@dataclass(slots=True, frozen=True)
+class HeardEid:
+    """What a buffer keeps of an advertised EID besides the EID itself.
 
-    Maps each EID to the wall-clock time of its newest sighting. Entries leave
-    by age (:data:`UNRESOLVED_MAX_AGE_S`) or, when the buffer is full, oldest
+    Attributes:
+        observed_at: Wall-clock time of the newest sighting.
+        rssi: Strongest signal of all sightings, in dBm; ``None`` if no
+            caller reported one.
+        frame_length: Length in bytes of the payload the newest sighting came
+            in (frame type, EID and hashed flags); ``None`` if unknown.
+        device_ids: Home Assistant device registry ids the newest sighting
+            was attributed to; empty for an EID that matched no device.
+
+    Deliberately no address: the address of an advertisement that matched no
+    device is a stable identifier of somebody else's tracker.
+    """
+
+    observed_at: float
+    rssi: int | None = None
+    frame_length: int | None = None
+    device_ids: tuple[str, ...] = ()
+
+
+class HeardEidBuffer:
+    """Bounded, in-memory record of advertised EIDs.
+
+    Maps each EID to a :class:`HeardEid`. Entries leave by age
+    (:data:`UNRESOLVED_MAX_AGE_S`) or, when the buffer is full, oldest
     sighting first. The buffer is written on the event loop only; a search
     receives a snapshot (:meth:`targets`), never the buffer itself.
     """
@@ -115,31 +170,60 @@ class UnresolvedEidBuffer:
         max_age: float = UNRESOLVED_MAX_AGE_S,
     ) -> None:
         """Create an empty buffer with the given bounds."""
-        self._entries: OrderedDict[bytes, float] = OrderedDict()
+        self._entries: OrderedDict[bytes, HeardEid] = OrderedDict()
         self._max_entries = max_entries
         self._max_age = max_age
 
-    def note(self, eid: bytes, observed_at: float) -> None:
+    def note(
+        self,
+        eid: bytes,
+        observed_at: float,
+        *,
+        rssi: int | None = None,
+        frame_length: int | None = None,
+        device_ids: tuple[str, ...] = (),
+    ) -> None:
         """Record a sighting of ``eid`` at wall-clock time ``observed_at``.
 
         Sightings do not arrive in order (Home Assistant replays its
-        advertisement history), so an older sighting never replaces a newer
-        one. Only the two EID lengths the protocol knows are kept.
+        advertisement history), so an older sighting never replaces what a
+        newer one recorded; it can still raise the strongest signal. Only the
+        two EID lengths the protocol knows are kept.
         """
         if len(eid) not in (LEGACY_EID_LENGTH, MODERN_EID_LENGTH):
             return
+        if isinstance(rssi, bool) or not isinstance(rssi, int):
+            # The value comes from whoever called the resolver, which may be
+            # another integration; anything but a plain number is no strength.
+            rssi = None
         previous = self._entries.get(eid)
-        if previous is not None and previous >= observed_at:
+        if previous is None:
+            self._entries[eid] = HeardEid(observed_at, rssi, frame_length, device_ids)
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
             return
-        self._entries[eid] = observed_at
-        self._entries.move_to_end(eid)
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
 
-    def targets(self, now: float) -> dict[bytes, float]:
-        """Return a snapshot ``{eid: newest sighting}`` and drop aged entries."""
+        strongest = previous.rssi
+        if rssi is not None and (strongest is None or rssi > strongest):
+            strongest = rssi
+        if previous.observed_at >= observed_at:
+            if strongest != previous.rssi:
+                self._entries[eid] = replace(previous, rssi=strongest)
+            return
+        self._entries[eid] = HeardEid(
+            observed_at,
+            strongest,
+            frame_length if frame_length is not None else previous.frame_length,
+            device_ids,
+        )
+        self._entries.move_to_end(eid)
+
+    def targets(self, now: float) -> dict[bytes, HeardEid]:
+        """Return a snapshot ``{eid: sighting}`` and drop aged entries."""
         horizon = now - self._max_age
-        for eid in [eid for eid, seen in self._entries.items() if seen < horizon]:
+        for eid in [
+            eid for eid, heard in self._entries.items() if heard.observed_at < horizon
+        ]:
             del self._entries[eid]
         return dict(self._entries)
 
@@ -253,24 +337,83 @@ def anchor_epoch(observed_at: float, counter: int) -> int:
     return int(observed_at) - counter - _ANCHOR_CENTRE_S
 
 
+def counter_zero_date(epoch: int) -> str:
+    """Return the UTC calendar date of wall-clock second ``epoch``, as ISO text.
+
+    For a report: the day a clock started is something a person can compare
+    with what they know about the tracker, a counter is not. ``epoch`` may be
+    negative (see :func:`anchor_epoch` for a counter above the Unix time), so
+    the date is computed from the epoch instead of through a timestamp
+    conversion, which rejects such values on some platforms.
+    """
+    return (_UNIX_EPOCH + timedelta(seconds=epoch)).date().isoformat()
+
+
+@dataclass(slots=True, frozen=True)
+class SearchKey:
+    """One key a search derives EIDs from.
+
+    Attributes:
+        key: The identity key itself, or the key of one of its component
+            series (``derive_component_key``).
+        index: Position of the identity key among the keys the caller passed.
+            A device can carry several candidate identity keys.
+        component: The FMDN component series ``key`` belongs to, ``None`` for
+            the identity key.
+    """
+
+    key: bytes = field(repr=False)
+    index: int
+    component: int | None = None
+
+
+def build_search_keys(
+    identity_keys: Sequence[bytes], *, components: Collection[int] = ()
+) -> tuple[SearchKey, ...]:
+    """Return the keys of a search: every identity key, then its series.
+
+    ``components`` names the component series to add per identity key, as the
+    resolver does for a device with several FMDN components
+    (``MEASURED_COMPONENT_ROWS``); empty for an ordinary tracker.
+
+    Raises:
+        ValueError: If a key does not have the length of an identity key.
+    """
+    for key in identity_keys:
+        if len(key) != EIK_LENGTH:
+            raise ValueError(f"Ephemeral Identity Key must be {EIK_LENGTH} bytes")
+    keys = [SearchKey(key=key, index=index) for index, key in enumerate(identity_keys)]
+    keys.extend(
+        SearchKey(
+            key=derive_component_key(key, component), index=index, component=component
+        )
+        for index, key in enumerate(identity_keys)
+        for component in sorted(components)
+    )
+    return tuple(keys)
+
+
 @dataclass(slots=True, frozen=True)
 class ClockSearchResult:
     """Outcome of :func:`search_clock_counter`.
 
     ``matched_eid`` is the target that matched, as it was heard. It is needed
-    to look up the sighting time and must not reach a log or a response;
+    to look up the sighting and must not reach a log or a response;
     :meth:`as_report` leaves it out.
     """
 
     result: str
     counters_checked: int
     duration_s: float
-    searched_from: int | None
-    searched_to: int | None
+    search_centre: int | None
+    searched_lowest: int | None
+    searched_highest: int | None
     variants: int
     counter: int | None = None
     variant: EidVariant | None = None
     is_reversed: bool = False
+    key_index: int | None = None
+    component: int | None = None
     matched_eid: bytes | None = field(default=None, repr=False)
 
     def as_report(self) -> dict[str, Any]:
@@ -278,8 +421,9 @@ class ClockSearchResult:
         report: dict[str, Any] = {
             "result": self.result,
             "counters_checked": self.counters_checked,
-            "searched_from": self.searched_from,
-            "searched_to": self.searched_to,
+            "search_centre": self.search_centre,
+            "searched_lowest": self.searched_lowest,
+            "searched_highest": self.searched_highest,
             "variants": self.variants,
             "duration_s": self.duration_s,
         }
@@ -287,6 +431,8 @@ class ClockSearchResult:
             report["variant"] = self.variant.value
             report["reversed"] = self.is_reversed
             report["counter"] = self.counter
+            report["identity_key_index"] = self.key_index
+            report["component"] = self.component
         return report
 
 
@@ -305,88 +451,139 @@ def _wanted_lookup(targets: Collection[bytes]) -> dict[bytes, tuple[bytes, bool]
     return wanted
 
 
-def search_clock_counter(  # noqa: PLR0913 - keyword-only tuning knobs
-    eik: bytes,
+def _aligned(counter: int) -> int:
+    """Clamp ``counter`` to the 32-bit range and align it to a rotation window."""
+    clamped = min(max(counter, 0), FHNA_COUNTER_MASK)
+    return clamped - clamped % ROTATION_PERIOD
+
+
+def _nearest_first(centre: int, lowest: int, highest: int) -> Iterator[int]:
+    """Yield the aligned counters of ``[lowest, highest]``, nearest to ``centre`` first.
+
+    One window ahead, one behind, two ahead, two behind, and so on; when one
+    side is used up the other continues alone. All three arguments are
+    rotation-aligned and ``lowest <= centre <= highest``.
+    """
+    yield centre
+    ahead = centre + ROTATION_PERIOD
+    behind = centre - ROTATION_PERIOD
+    while ahead <= highest or behind >= lowest:
+        if ahead <= highest:
+            yield ahead
+            ahead += ROTATION_PERIOD
+        if behind >= lowest:
+            yield behind
+            behind -= ROTATION_PERIOD
+
+
+def _yield_interpreter() -> None:
+    """Let other threads run; see :data:`_YIELD_AFTER_S`."""
+    time.sleep(_YIELD_S)
+
+
+def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword-only knobs
+    keys: Sequence[SearchKey],
     targets: Collection[bytes],
     *,
+    centre: int,
     upper: int,
     lower: int = 0,
     stop: threading.Event | None = None,
     time_budget: float = SEARCH_TIME_BUDGET_S,
     now: Callable[[], float] = time.monotonic,
+    pause: Callable[[], None] | None = _yield_interpreter,
 ) -> ClockSearchResult:
-    """Find the rotation-aligned counter under which ``eik`` yields a target.
+    """Find the rotation-aligned counter under which a key yields a target.
 
-    Walks the counters from ``upper`` down to ``lower`` in steps of one
-    rotation period. Newest first, because the likely case is a clock that
-    fell a few hours or days behind; a clock that restarted at zero is found
-    last. Per counter the pseudorandom block is computed once and serialized
-    for every variant that can produce a target of the lengths at hand.
+    Walks the counters between ``lower`` and ``upper`` in steps of one
+    rotation period, nearest to ``centre`` first: the likely case is a clock
+    that is hours or days off, and a search that is cut short by its budget
+    has then covered the plausible part. Per counter and key the pseudorandom
+    block is computed once and serialized for every form the resolver would
+    try: an identity key in every variant that can produce a target of the
+    lengths at hand, forward and reversed; a component series key as a
+    forward legacy EID, the only form measured for it.
 
     Pure and synchronous: it reads no resolver state and is meant to run in
     an executor thread. ``stop`` ends it within :data:`_CHECK_EVERY` counters
     when the caller is cancelled.
 
     Args:
-        eik: The 32-byte ephemeral identity key of the tracker.
-        targets: EIDs that were heard and matched no device (20 or 32 bytes).
+        keys: The keys to derive from (:func:`build_search_keys`).
+        targets: EIDs that were heard (20 or 32 bytes).
+        centre: The counter the search starts at; clamped into the range.
         upper: Highest counter to try; aligned down to a rotation boundary.
         lower: Lowest counter to try; the window containing it is included.
         stop: Optional flag that cancels the search.
         time_budget: Wall-clock limit in seconds.
         now: Monotonic clock, injectable for tests.
+        pause: Called after every :data:`_YIELD_AFTER_S` of work to let
+            other threads run; ``None`` to run flat out.
 
     Returns:
         The outcome; ``result`` is one of the ``RESULT_*`` constants.
 
     Raises:
-        ValueError: If ``eik`` does not have the length of an identity key.
+        ValueError: If ``keys`` is empty.
     """
+    if not keys:
+        raise ValueError("A beacon clock search needs at least one key")
     started = now()
     lengths = {len(target) for target in targets}
     want_20 = LEGACY_EID_LENGTH in lengths
     want_32 = MODERN_EID_LENGTH in lengths
-    variants = (4 if want_20 else 0) + (3 if want_32 else 0)
+    per_identity_key = (4 if want_20 else 0) + (3 if want_32 else 0)
+    variants = sum(
+        per_identity_key if key.component is None else int(want_20) for key in keys
+    )
 
-    first = min(max(upper, 0), FHNA_COUNTER_MASK)
-    first -= first % ROTATION_PERIOD
-    last = max(lower, 0)
-    last -= last % ROTATION_PERIOD
+    highest = _aligned(upper)
+    lowest = _aligned(lower)
 
-    if not (want_20 or want_32) or first < last:
+    if not (want_20 or want_32) or highest < lowest:
         return ClockSearchResult(
-            result=RESULT_NO_TARGETS if not variants else RESULT_NO_MATCH,
+            result=RESULT_NO_MATCH if variants else RESULT_NO_TARGETS,
             counters_checked=0,
             duration_s=0.0,
-            searched_from=None,
-            searched_to=None,
+            search_centre=None,
+            searched_lowest=None,
+            searched_highest=None,
             variants=variants,
         )
 
+    start = min(max(_aligned(centre), lowest), highest)
     wanted = _wanted_lookup(targets)
+    forward = frozenset(targets)
     checked = 0
-    reached: int | None = None
+    last_pause = started
+    reached_low: int | None = None
+    reached_high: int | None = None
     result = RESULT_NO_MATCH
 
     def _outcome(
         counter: int | None = None,
         variant: EidVariant | None = None,
         hit: tuple[bytes, bool] | None = None,
+        key: SearchKey | None = None,
     ) -> ClockSearchResult:
         return ClockSearchResult(
             result=RESULT_MATCH if hit is not None else result,
             counters_checked=checked,
             duration_s=round(now() - started, 1),
-            searched_from=first,
-            searched_to=reached,
+            search_centre=start,
+            searched_lowest=reached_low,
+            searched_highest=reached_high,
             variants=variants,
             counter=counter,
             variant=variant,
             is_reversed=hit[1] if hit is not None else False,
+            key_index=key.index if key is not None else None,
+            component=key.component if key is not None else None,
             matched_eid=hit[0] if hit is not None else None,
         )
 
-    for counter in range(first, last - 1, -ROTATION_PERIOD):
+    legacy = EidVariant.LEGACY_SECP160R1_X20_BE
+    for counter in _nearest_first(start, lowest, highest):
         if checked % _CHECK_EVERY == 0:
             if stop is not None and stop.is_set():
                 result = RESULT_CANCELLED
@@ -394,24 +591,41 @@ def search_clock_counter(  # noqa: PLR0913 - keyword-only tuning knobs
             if now() - started > time_budget:
                 result = RESULT_TIME_BUDGET_EXHAUSTED
                 break
+        if pause is not None:
+            moment = now()
+            if moment - last_pause >= _YIELD_AFTER_S:
+                pause()
+                last_pause = now()
         checked += 1
-        reached = counter
-        block = prf_aes_256_ecb(eik, build_table10_prf_input(counter))
+        if reached_low is None or counter < reached_low:
+            reached_low = counter
+        if reached_high is None or counter > reached_high:
+            reached_high = counter
+        prf_input = build_table10_prf_input(counter)
 
-        if want_20:
-            legacy = EidVariant.LEGACY_SECP160R1_X20_BE
-            hit = wanted.get(_serialize_variant(block, legacy))
-            if hit is not None:
-                return _outcome(counter, legacy, hit)
-        for long_variant, short_variant in _P256_PAIRS:
-            x_coordinate = _serialize_variant(block, long_variant)
-            if want_32:
-                hit = wanted.get(x_coordinate)
-                if hit is not None:
-                    return _outcome(counter, long_variant, hit)
+        for key in keys:
+            if key.component is not None and not want_20:
+                continue
+            block = prf_aes_256_ecb(key.key, prf_input)
+            if key.component is not None:
+                eid = _serialize_variant(block, legacy)
+                if eid in forward:
+                    return _outcome(counter, legacy, (eid, False), key)
+                continue
+
             if want_20:
-                hit = wanted.get(x_coordinate[:LEGACY_EID_LENGTH])
+                hit = wanted.get(_serialize_variant(block, legacy))
                 if hit is not None:
-                    return _outcome(counter, short_variant, hit)
+                    return _outcome(counter, legacy, hit, key)
+            for long_variant, short_variant in _P256_PAIRS:
+                x_coordinate = _serialize_variant(block, long_variant)
+                if want_32:
+                    hit = wanted.get(x_coordinate)
+                    if hit is not None:
+                        return _outcome(counter, long_variant, hit, key)
+                if want_20:
+                    hit = wanted.get(x_coordinate[:LEGACY_EID_LENGTH])
+                    if hit is not None:
+                        return _outcome(counter, short_variant, hit, key)
 
     return _outcome()

@@ -22,23 +22,33 @@ import pytest
 from custom_components.googlefindmy import eid_resolver as resolver_module
 from custom_components.googlefindmy.coordinator import DeviceIdentity
 from custom_components.googlefindmy.eid_clock_recovery import (
+    RESULT_CANCELLED,
     RESULT_MATCH,
     RESULT_NO_MATCH,
     RESULT_NO_TARGETS,
+    SEARCH_AHEAD_DEFAULT_DAYS,
+    SEARCH_TIME_BUDGET_S,
     ClockAnchor,
+    HeardEid,
 )
 from custom_components.googlefindmy.eid_resolver import (
     CLOCK_ANCHOR_TIME_BASIS,
     CLOCK_RECOVERY_BUSY,
     CLOCK_RECOVERY_NO_EIK,
     CLOCK_RECOVERY_NO_PAIR_DATE,
+    CLOCK_RECOVERY_REPORT_HEARD,
+    HEARD_MATCHED,
+    HEARD_MATCHED_THIS_DEVICE,
+    HEARD_UNRESOLVED,
     GoogleFindMyEIDResolver,
     WorkItem,
     _anchor_fingerprint,
 )
 from custom_components.googlefindmy.FMDNCrypto.eid_generator import (
+    MEASURED_COMPONENT_ROWS,
     ROTATION_PERIOD,
     EidVariant,
+    derive_component_key,
     generate_eid_variant,
 )
 
@@ -50,6 +60,8 @@ LEGACY = EidVariant.LEGACY_SECP160R1_X20_BE
 DAY = 24 * 60 * 60
 NOW = 1_800_000_000
 PAIR_DATE = NOW - 400 * DAY
+# The UTC calendar date of PAIR_DATE, as a report shows it.
+PAIR_DAY = "2025-12-11"
 # The tracker's clock fell three days and a bit behind: far outside the
 # windows around the pairing date, which reach about 85 minutes.
 LAG = 3 * DAY + 5_000
@@ -183,9 +195,50 @@ def at() -> Iterator[Any]:
         yield _set
 
 
-def _hear(resolver: GoogleFindMyEIDResolver, eid: bytes) -> Any:
+def _hear(resolver: GoogleFindMyEIDResolver, eid: bytes, **scan: Any) -> Any:
     """Feed one advertisement to the resolver, as the BLE scanner does."""
-    return resolver.resolve_eid(eid)
+    return resolver.resolve_eid(eid, **scan)
+
+
+def _options(**overrides: Any) -> dict[str, Any]:
+    """The options a report echoes, at their defaults unless overridden."""
+    options: dict[str, Any] = {
+        "listen_seconds": 0,
+        "ahead_days": 1,
+        "time_budget_seconds": SEARCH_TIME_BUDGET_S,
+        "min_rssi": None,
+        "include_matched": False,
+        "identity_keys": 1,
+        "component_series": 0,
+    }
+    options.update(overrides)
+    return options
+
+
+def _recover(
+    resolver: GoogleFindMyEIDResolver, identities: list[Any], **options: Any
+) -> Any:
+    """Start a recovery that reaches one day ahead unless the test says otherwise.
+
+    The action's own default reaches three years ahead, about 92 000 rotation
+    windows per search. These tests are about what a search does, not how far
+    it goes; ``test_the_default_reach_is_three_years`` pins the default.
+    """
+    options.setdefault("ahead_days", 1)
+    return resolver.async_recover_beacon_clock(identities, **options)
+
+
+def _heard_row(**overrides: Any) -> dict[str, Any]:
+    """One row of a report's ``heard`` list: a bare 20-byte EID heard now."""
+    row: dict[str, Any] = {
+        "rssi": None,
+        "age_s": 0,
+        "frame_length": 20,
+        "source": HEARD_UNRESOLVED,
+        "target": True,
+    }
+    row.update(overrides)
+    return row
 
 
 # ---------------------------------------------------------------------------
@@ -207,36 +260,48 @@ async def test_shifted_clock_is_recovered_and_resolves_afterwards(
 
     caplog.set_level(logging.DEBUG)
     caplog.clear()
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     counter = _tracker_counter(NOW)
-    offset = counter - _aligned(NOW - PAIR_DATE)
+    expected = _aligned(NOW - PAIR_DATE)
+    offset = counter - expected
+    ahead_limit = _aligned(NOW - PAIR_DATE + DAY)
     assert report == {
         "result": RESULT_MATCH,
         "targets": 1,
-        "listen_seconds": 0,
+        "heard_total": 1,
+        "heard": [_heard_row()],
+        **_options(),
         "expected_basis": "pair_date",
-        "expected_counter": _aligned(NOW - PAIR_DATE),
+        "expected_counter": expected,
+        "expected_zero_date": PAIR_DAY,
         "counters_checked": report["counters_checked"],
-        "searched_from": _aligned(NOW - PAIR_DATE + DAY),
-        "searched_to": counter,
+        "search_centre": expected,
+        "searched_lowest": counter,
+        "searched_highest": ahead_limit,
         "variants": 4,
         "duration_s": report["duration_s"],
         "variant": LEGACY.value,
         "reversed": False,
         "counter": counter,
+        "identity_key_index": 0,
+        "component": None,
         "offset_seconds": offset,
         "offset_rotations": offset // ROTATION_PERIOD,
         "offset_days": round(offset / DAY, 2),
         "direction": "behind",
+        # The clock started LAG after the pairing date, three days later.
+        "counter_zero_date": "2025-12-14",
         "sighting_age_s": 0,
+        "target_source": HEARD_UNRESOLVED,
+        "target_rssi": None,
         "anchor_stored": True,
         "resolvable_now": True,
     }
     assert -LAG - ROTATION_PERIOD < offset <= -LAG + ROTATION_PERIOD
-    # Every rotation boundary from one day ahead down to the match, once.
+    # Every window from the match up to one day ahead of the expectation, once.
     assert report["counters_checked"] == (
-        (report["searched_from"] - counter) // ROTATION_PERIOD + 1
+        (ahead_limit - counter) // ROTATION_PERIOD + 1
     )
 
     # Neither the EID nor the key reaches a log record of the recovery.
@@ -277,7 +342,7 @@ async def test_anchor_outlives_the_lock_and_a_restart(at: Any) -> None:
     first = _new_resolver(anchor_store=store)
     await first.async_refresh(wait=True)
     assert _hear(first, _tracker_eid(NOW)) is None
-    report = await first.async_recover_beacon_clock(_identity())
+    report = await _recover(first, [_identity()])
     assert report["result"] == RESULT_MATCH
     await first.hass.drain()  # type: ignore[attr-defined]
     assert store.saves == 1
@@ -315,7 +380,7 @@ async def test_recovery_replaces_a_lock_on_the_old_clock(at: Any) -> None:
 
     shifted = _tracker_eid(NOW)
     assert _hear(resolver, shifted) is None
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_MATCH
     assert report["resolvable_now"] is True
@@ -328,13 +393,13 @@ async def test_recovery_replaces_a_lock_on_the_old_clock(at: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_clock_ahead_of_the_expectation_is_found_and_named(at: Any) -> None:
-    """The search starts one day past the expectation; a fast clock is in it."""
+    """The search reaches one day past the expectation; a fast clock is in it."""
     resolver = _new_resolver()
     await resolver.async_refresh(wait=True)
     ahead = -10 * 3600  # ten hours fast
     assert _hear(resolver, _tracker_eid(NOW, lag=ahead)) is None
 
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_MATCH
     assert report["direction"] == "ahead"
@@ -352,7 +417,7 @@ async def test_clock_restarted_at_zero_is_found(at: Any) -> None:
     lag = NOW - PAIR_DATE - since_restart
     assert _hear(resolver, _tracker_eid(NOW, lag=lag)) is None
 
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_MATCH
     assert report["counter"] == _aligned(since_restart)
@@ -371,7 +436,7 @@ async def test_offset_is_measured_at_the_sighting_not_at_the_call(at: Any) -> No
     assert _hear(resolver, eid) is None
 
     at(NOW + 30 * 60)
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_MATCH
     assert report["sighting_age_s"] == 30 * 60
@@ -391,7 +456,7 @@ async def test_secrets_date_is_the_fallback_expectation(at: Any) -> None:
     await resolver.async_refresh(wait=True)
     assert _hear(resolver, _tracker_eid(NOW)) is None
 
-    report = await resolver.async_recover_beacon_clock(identity)
+    report = await _recover(resolver, [identity])
 
     assert report["result"] == RESULT_MATCH
     assert report["expected_basis"] == "secrets_creation_date"
@@ -408,14 +473,17 @@ async def test_nothing_heard_is_reported_as_no_targets(at: Any) -> None:
     """Shortly after a start the buffer is empty: say so, search nothing."""
     resolver = _new_resolver()
 
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report == {
         "result": RESULT_NO_TARGETS,
         "targets": 0,
-        "listen_seconds": 0,
+        "heard_total": 0,
+        "heard": [],
+        **_options(),
         "expected_basis": "pair_date",
         "expected_counter": _aligned(NOW - PAIR_DATE),
+        "expected_zero_date": PAIR_DAY,
     }
     assert resolver._clock_anchors == {}
 
@@ -427,7 +495,7 @@ async def test_aged_targets_do_not_count(at: Any) -> None:
     resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
 
     at(NOW + 46 * 60)
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_NO_TARGETS
     assert report["targets"] == 0
@@ -446,9 +514,7 @@ async def test_listening_collects_targets_before_the_search(at: Any) -> None:
         assert _hear(resolver, eid) is None  # heard while listening
 
     with patch.object(resolver_module.asyncio, "sleep", _sleep):
-        report = await resolver.async_recover_beacon_clock(
-            _identity(), listen_seconds=120
-        )
+        report = await _recover(resolver, [_identity()], listen_seconds=120)
 
     assert slept == [120]
     assert report["result"] == RESULT_MATCH
@@ -463,11 +529,12 @@ async def test_foreign_advertisements_give_no_match_and_no_anchor(at: Any) -> No
     await resolver.async_refresh(wait=True)
     assert _hear(resolver, _tracker_eid(NOW, eik=OTHER_EIK)) is None
 
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_NO_MATCH
     assert report["targets"] == 1
-    assert report["searched_to"] == 0
+    assert report["searched_lowest"] == 0
+    assert report["searched_highest"] == _aligned(NOW - PAIR_DATE + DAY)
     assert "counter" not in report
     assert "anchor_stored" not in report
     assert resolver._clock_anchors == {}
@@ -482,7 +549,7 @@ async def test_missing_identity_key_is_reported(at: Any, key: Any) -> None:
     resolver = _new_resolver()
     resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
 
-    report = await resolver.async_recover_beacon_clock(_identity(identity_key=key))
+    report = await _recover(resolver, [_identity(identity_key=key)])
 
     assert report == {"result": CLOCK_RECOVERY_NO_EIK}
 
@@ -503,7 +570,7 @@ async def test_missing_provisioning_date_is_reported(
     resolver = _new_resolver()
     resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
 
-    report = await resolver.async_recover_beacon_clock(_identity(**dates))
+    report = await _recover(resolver, [_identity(**dates)])
 
     assert report == {"result": CLOCK_RECOVERY_NO_PAIR_DATE}
 
@@ -522,19 +589,15 @@ async def test_second_search_is_refused_while_one_runs(at: Any) -> None:
         return target(*args)
 
     resolver.hass.async_add_executor_job = _slow_job  # type: ignore[method-assign]
-    first = asyncio.create_task(resolver.async_recover_beacon_clock(_identity()))
+    first = asyncio.create_task(_recover(resolver, [_identity()]))
     await started.wait()
 
-    assert await resolver.async_recover_beacon_clock(_identity()) == {
-        "result": CLOCK_RECOVERY_BUSY
-    }
+    assert await _recover(resolver, [_identity()]) == {"result": CLOCK_RECOVERY_BUSY}
 
     release.set()
     assert (await first)["result"] == RESULT_MATCH
     # The lock is free again.
-    assert (await resolver.async_recover_beacon_clock(_identity()))[
-        "result"
-    ] == RESULT_NO_TARGETS
+    assert (await _recover(resolver, [_identity()]))["result"] == RESULT_NO_TARGETS
 
 
 @pytest.mark.asyncio
@@ -551,11 +614,470 @@ async def test_cancelling_the_caller_stops_the_search_thread(at: Any) -> None:
     resolver.hass.async_add_executor_job = _cancelled_job  # type: ignore[method-assign]
 
     with pytest.raises(asyncio.CancelledError):
-        await resolver.async_recover_beacon_clock(_identity())
+        await _recover(resolver, [_identity()])
 
     assert seen["stop"].is_set()
     assert resolver._clock_anchors == {}
     assert not resolver._clock_search_lock.locked()
+
+
+@pytest.mark.asyncio
+async def test_stopping_the_resolver_stops_a_running_search(at: Any) -> None:
+    """An unload during a search ends it; nothing is written afterwards."""
+    resolver = _new_resolver()
+    resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _slow_job(target: Any, *args: Any) -> Any:
+        started.set()
+        await release.wait()
+        return target(*args)
+
+    resolver.hass.async_add_executor_job = _slow_job  # type: ignore[method-assign]
+    search = asyncio.create_task(_recover(resolver, [_identity()]))
+    await started.wait()
+    assert resolver._clock_search_stop is not None
+
+    resolver.stop()
+    release.set()
+    report = await search
+
+    assert report["result"] == RESULT_CANCELLED
+    assert report["counters_checked"] == 0
+    assert resolver._clock_anchors == {}
+    assert resolver._clock_search_stop is None
+
+
+# ---------------------------------------------------------------------------
+# Options of a search: reach ahead, time budget
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_clock_far_ahead_needs_the_reach_to_be_widened(at: Any) -> None:
+    """Twenty days fast: outside a reach of one day, inside a wider one.
+
+    The case of a tracker that keeps counting across a new provisioning, so
+    that its clock is older than its pairing date.
+    """
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    fast = 20 * DAY
+    eid = _tracker_eid(NOW, lag=-fast)
+    assert _hear(resolver, eid) is None
+
+    narrow = await _recover(resolver, [_identity()], ahead_days=1)
+
+    assert narrow["result"] == RESULT_NO_MATCH
+    assert narrow["ahead_days"] == 1
+    assert narrow["searched_highest"] == _aligned(NOW - PAIR_DATE + DAY)
+    assert "counter_zero_date" not in narrow
+    assert resolver._clock_anchors == {}
+
+    widened = await _recover(resolver, [_identity()], ahead_days=30)
+
+    assert widened["result"] == RESULT_MATCH
+    assert widened["ahead_days"] == 30
+    assert widened["direction"] == "ahead"
+    assert widened["offset_days"] == pytest.approx(20, abs=0.02)
+    # Twenty days before the pairing date: the clock is older than the pairing.
+    assert widened["expected_zero_date"] == PAIR_DAY
+    assert widened["counter_zero_date"] == "2025-11-21"
+    assert widened["counter"] == _tracker_counter(NOW, lag=-fast)
+    # Nearest first: the search went as far behind as ahead, not to zero.
+    expected = _aligned(NOW - PAIR_DATE)
+    assert widened["searched_highest"] == widened["counter"]
+    assert expected - widened["searched_lowest"] == pytest.approx(
+        widened["counter"] - expected, abs=ROTATION_PERIOD
+    )
+    assert widened["resolvable_now"] is True
+    assert _hear(resolver, eid) is not None
+
+
+@pytest.mark.asyncio
+async def test_the_default_reach_is_three_years(at: Any) -> None:
+    """Without ``ahead_days`` a search reaches three years past the expectation.
+
+    Far enough for a tracker that has counted since it was first set up and
+    was paired anew later; the search itself is stopped at once here.
+    """
+    resolver = _new_resolver()
+    resolver._unresolved_eids.note(_tracker_eid(NOW, eik=OTHER_EIK), float(NOW))
+    seen: dict[str, Any] = {}
+
+    async def _recording_job(target: Any, *args: Any) -> Any:
+        seen.update(target.keywords)
+        target.keywords["stop"].set()
+        return target(*args)
+
+    resolver.hass.async_add_executor_job = _recording_job  # type: ignore[method-assign]
+
+    report = await resolver.async_recover_beacon_clock([_identity()])
+
+    assert SEARCH_AHEAD_DEFAULT_DAYS == 3 * 365
+    assert report["ahead_days"] == SEARCH_AHEAD_DEFAULT_DAYS
+    assert seen["upper"] == NOW - PAIR_DATE + 3 * 365 * DAY
+    assert seen["time_budget"] == SEARCH_TIME_BUDGET_S
+
+
+@pytest.mark.asyncio
+async def test_search_options_reach_the_search(at: Any) -> None:
+    """Reach and time budget are passed on as given."""
+    resolver = _new_resolver()
+    resolver._unresolved_eids.note(_tracker_eid(NOW, eik=OTHER_EIK), float(NOW))
+    seen: dict[str, Any] = {}
+
+    async def _recording_job(target: Any, *args: Any) -> Any:
+        seen.update(target.keywords)
+        seen["keys"] = target.args[0]
+        target.keywords["stop"].set()  # nothing to compute for this test
+        return target(*args)
+
+    resolver.hass.async_add_executor_job = _recording_job  # type: ignore[method-assign]
+
+    report = await _recover(
+        resolver, [_identity()], ahead_days=3650, time_budget_seconds=3600
+    )
+
+    expected_now = NOW - PAIR_DATE
+    assert seen["centre"] == expected_now
+    assert seen["upper"] == expected_now + 3650 * DAY
+    assert seen["time_budget"] == 3600
+    assert [(key.index, key.component) for key in seen["keys"]] == [(0, None)]
+    assert report["ahead_days"] == 3650
+    assert report["time_budget_seconds"] == 3600
+
+
+@pytest.mark.asyncio
+async def test_anchor_of_a_counter_above_the_unix_time_builds_windows() -> None:
+    """A learned epoch before 1970 is a valid anchor, not an invalid date.
+
+    The whole 32-bit counter can be searched; a counter above the Unix time
+    gives an epoch below zero, which the checks for reported dates reject.
+    """
+    resolver = _new_resolver()
+    counter = _aligned(NOW + 700_000_000)
+    resolver._clock_anchors[REGISTRY_ID] = _anchor(
+        epoch=NOW - counter - ROTATION_PERIOD // 2, counter=counter
+    )
+    assert resolver._clock_anchors[REGISTRY_ID].epoch < 0
+
+    by_basis, invalid_hint = _relative_windows(resolver, _work_item(resolver))
+
+    assert invalid_hint is False
+    timestamps = [w.timestamp for w in by_basis[CLOCK_ANCHOR_TIME_BASIS].windows]
+    assert counter in timestamps
+
+
+# ---------------------------------------------------------------------------
+# Which advertisements are targets: signal strength, matched ones
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_min_rssi_narrows_the_targets_to_the_tracker_at_the_scanner(
+    at: Any,
+) -> None:
+    """Only what was heard strongly enough is searched for; the rest is listed."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    own = _tracker_eid(NOW)
+    foreign = _tracker_eid(NOW, eik=OTHER_EIK)
+    unmeasured = _tracker_eid(NOW - 2 * ROTATION_PERIOD, eik=OTHER_EIK)
+    assert _hear(resolver, own, rssi=-41) is None
+    assert _hear(resolver, foreign, rssi=-83) is None
+    assert _hear(resolver, unmeasured) is None
+
+    report = await _recover(resolver, [_identity()], min_rssi=-50)
+
+    assert report["result"] == RESULT_MATCH
+    assert report["min_rssi"] == -50
+    assert report["targets"] == 1
+    assert report["heard_total"] == 3
+    # Strongest first; an advertisement without a strength comes last and is
+    # no target once a minimum is asked for.
+    assert report["heard"] == [
+        _heard_row(rssi=-41),
+        _heard_row(rssi=-83, target=False),
+        _heard_row(target=False),
+    ]
+    assert report["target_rssi"] == -41
+    assert report["target_source"] == HEARD_UNRESOLVED
+
+
+@pytest.mark.asyncio
+async def test_a_weakly_heard_tracker_is_no_target_under_min_rssi(at: Any) -> None:
+    """The tracker is in the buffer but too weak: no targets, and visibly so."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    assert _hear(resolver, _tracker_eid(NOW), rssi=-72) is None
+
+    report = await _recover(resolver, [_identity()], min_rssi=-50)
+
+    assert report["result"] == RESULT_NO_TARGETS
+    assert report["targets"] == 0
+    assert report["heard_total"] == 1
+    assert report["heard"] == [_heard_row(rssi=-72, target=False)]
+    assert "counters_checked" not in report
+
+
+@pytest.mark.asyncio
+async def test_the_report_shows_no_eid_of_what_was_heard(at: Any) -> None:
+    """Signal, age and length of each advertisement, nothing that names it."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    own = _tracker_eid(NOW)
+    foreign = _tracker_eid(NOW, eik=OTHER_EIK)
+    # As the scanner hands it over: frame type, EID, hashed flags.
+    assert _hear(resolver, b"\x40" + own + b"\x00", rssi=-30) is None
+    assert _hear(resolver, b"\x40" + foreign + b"\x00", rssi=-60) is None
+    at(NOW + 90)
+
+    report = await _recover(resolver, [_identity()])
+
+    assert report["heard"] == [
+        _heard_row(rssi=-30, age_s=90, frame_length=22),
+        _heard_row(rssi=-60, age_s=90, frame_length=22),
+    ]
+    shown = repr(report)
+    for eid in (own, foreign):
+        assert eid.hex() not in shown
+        assert eid.hex()[:8] not in shown
+        assert repr(eid) not in shown
+    assert EIK.hex()[:8] not in shown
+
+
+@pytest.mark.asyncio
+async def test_the_heard_list_is_capped_and_strongest_first(at: Any) -> None:
+    """A busy neighbourhood does not make the response long."""
+    resolver = _new_resolver()
+    for index in range(CLOCK_RECOVERY_REPORT_HEARD + 15):
+        resolver._unresolved_eids.note(
+            index.to_bytes(20, "big"), float(NOW), rssi=-100 + index
+        )
+    resolver.hass.async_add_executor_job = _cancelled_search  # type: ignore[method-assign]
+
+    report = await _recover(resolver, [_identity()])
+
+    strengths = [row["rssi"] for row in report["heard"]]
+    assert report["heard_total"] == CLOCK_RECOVERY_REPORT_HEARD + 15
+    assert report["targets"] == CLOCK_RECOVERY_REPORT_HEARD + 15
+    assert len(strengths) == CLOCK_RECOVERY_REPORT_HEARD
+    assert strengths == sorted(strengths, reverse=True)
+    assert strengths[0] == -100 + CLOCK_RECOVERY_REPORT_HEARD + 14
+
+
+async def _cancelled_search(target: Any, *args: Any) -> Any:
+    """Executor double: run the search with its stop flag set, so it does no work."""
+    target.keywords["stop"].set()
+    return target(*args)
+
+
+@pytest.mark.asyncio
+async def test_cross_check_finds_a_tracker_that_resolves_normally(at: Any) -> None:
+    """``include_matched``: a healthy tracker must match with an offset near zero.
+
+    The proof that the search works, independent of any shifted tracker. It
+    stores nothing: the clock is known, and the lock stays as it is.
+    """
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    on_time = generate_eid_variant(EIK, _aligned(NOW - PAIR_DATE), LEGACY)
+    assert _hear(resolver, on_time, rssi=-55) is not None
+    lock = resolver._locks[REGISTRY_ID]
+    await resolver.hass.drain()  # type: ignore[attr-defined]  # the lock's own save
+
+    without = await _recover(resolver, [_identity()])
+    report = await _recover(resolver, [_identity()], include_matched=True)
+
+    assert without["result"] == RESULT_NO_TARGETS
+    assert report["result"] == RESULT_MATCH
+    assert report["include_matched"] is True
+    assert report["heard"] == [_heard_row(rssi=-55, source=HEARD_MATCHED_THIS_DEVICE)]
+    assert report["counters_checked"] == 1
+    assert report["offset_seconds"] == 0
+    assert report["direction"] == "as_expected"
+    assert report["target_source"] == HEARD_MATCHED_THIS_DEVICE
+    assert report["anchor_stored"] is False
+    assert report["resolvable_now"] is True
+    assert resolver._clock_anchors == {}
+    assert resolver._locks[REGISTRY_ID] is lock
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_cross_check_does_not_match_another_tracker(at: Any) -> None:
+    """A matched advertisement of another device is a target that never fits."""
+    other = _identity(registry_id="reg-other", canonical_id="can-other")
+    resolver = _new_resolver(identities=[_identity(identity_key=OTHER_EIK), other])
+    await resolver.async_refresh(wait=True)
+    on_time = generate_eid_variant(EIK, _aligned(NOW - PAIR_DATE), LEGACY)
+    match = _hear(resolver, on_time)
+    assert match is not None
+    assert match.device_id == "reg-other"
+
+    report = await _recover(
+        resolver, [_identity(identity_key=OTHER_EIK)], include_matched=True
+    )
+
+    assert report["result"] == RESULT_NO_MATCH
+    assert report["heard"] == [_heard_row(source=HEARD_MATCHED)]
+    assert resolver._clock_anchors == {}
+
+
+@pytest.mark.asyncio
+async def test_a_matched_advertisement_is_no_unresolved_target_any_more(
+    at: Any,
+) -> None:
+    """Once an EID resolves it leaves the unresolved targets by itself."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    on_time = generate_eid_variant(EIK, _aligned(NOW - PAIR_DATE), LEGACY)
+    resolver._unresolved_eids.note(on_time, float(NOW - 60))
+
+    assert _hear(resolver, on_time) is not None
+
+    assert len(resolver._unresolved_eids) == 0
+    assert resolver._matched_eids.targets(float(NOW)) == {
+        on_time: HeardEid(float(NOW), None, len(on_time), (REGISTRY_ID,))
+    }
+
+
+# ---------------------------------------------------------------------------
+# Every key the resolver would use: candidate keys, component series
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_every_candidate_identity_key_is_searched(at: Any) -> None:
+    """A device with two candidate keys: the tracker uses the second one.
+
+    The coordinator reports one identity per candidate key. The anchor
+    belongs to the key that matched and survives the refresh, in which the
+    work item of the other candidate sees a key that is not the anchor's.
+    """
+    candidates = [_identity(identity_key=OTHER_EIK), _identity()]
+    resolver = _new_resolver(identities=candidates)
+    await resolver.async_refresh(wait=True)
+    eid = _tracker_eid(NOW)
+    assert _hear(resolver, eid) is None
+
+    report = await _recover(resolver, candidates)
+
+    assert report["result"] == RESULT_MATCH
+    assert report["identity_keys"] == 2
+    assert report["identity_key_index"] == 1
+    assert report["variants"] == 8
+    assert report["resolvable_now"] is True
+    anchor = resolver._clock_anchors[REGISTRY_ID]
+    assert anchor.key_fingerprint == _anchor_fingerprint(EIK)
+
+    # Later refreshes keep the anchor, and the tracker keeps resolving.
+    at(NOW + 2 * 3600)
+    await resolver.async_refresh(wait=True)
+    assert resolver._clock_anchors == {REGISTRY_ID: anchor}
+    assert _hear(resolver, _tracker_eid(NOW + 2 * 3600)) is not None
+
+
+@pytest.mark.asyncio
+async def test_the_same_key_twice_is_searched_once(at: Any) -> None:
+    """Duplicate identities add no work and no second key to the report."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    assert _hear(resolver, _tracker_eid(NOW)) is None
+
+    report = await _recover(resolver, [_identity(), _identity()])
+
+    assert report["result"] == RESULT_MATCH
+    assert report["identity_keys"] == 1
+    assert report["variants"] == 4
+
+
+@pytest.mark.asyncio
+async def test_identities_of_another_device_are_ignored(at: Any) -> None:
+    """A caller's mix-up cannot attribute one tracker's clock to another."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    assert _hear(resolver, _tracker_eid(NOW)) is None
+    stranger = _identity(registry_id="reg-other", identity_key=EIK)
+
+    report = await _recover(resolver, [_identity(identity_key=OTHER_EIK), stranger])
+
+    assert report["result"] == RESULT_NO_MATCH
+    assert report["identity_keys"] == 1
+    assert resolver._clock_anchors == {}
+
+
+@pytest.mark.asyncio
+async def test_no_identities_is_reported_as_no_key(at: Any) -> None:
+    """An empty list is the same as a device without a key."""
+    resolver = _new_resolver()
+
+    assert await _recover(resolver, []) == {"result": CLOCK_RECOVERY_NO_EIK}
+
+
+@pytest.mark.asyncio
+async def test_component_series_of_a_multi_component_device_is_searched(
+    at: Any,
+) -> None:
+    """A device with several FMDN components advertises series EIDs too.
+
+    The resolver builds them from the series key; the search uses the same
+    keys, so a shifted clock is found on a series EID as well, and the anchor
+    then brings the series into the lookup.
+    """
+    identity = _identity(trackable_components=2)
+    resolver = _new_resolver(identities=[identity])
+    await resolver.async_refresh(wait=True)
+    component = MEASURED_COMPONENT_ROWS[1]
+    series_eid = _tracker_eid(NOW, eik=derive_component_key(EIK, component))
+    assert _hear(resolver, series_eid) is None
+
+    report = await _recover(resolver, [identity])
+
+    assert report["result"] == RESULT_MATCH
+    assert report["component_series"] == len(MEASURED_COMPONENT_ROWS)
+    assert report["component"] == component
+    assert report["variants"] == 4 + len(MEASURED_COMPONENT_ROWS)
+    assert report["resolvable_now"] is True
+    # The anchor is filed under the identity key, as the resolver's lookup is.
+    assert resolver._clock_anchors[REGISTRY_ID].key_fingerprint == (
+        _anchor_fingerprint(EIK)
+    )
+    match = _hear(resolver, series_eid)
+    assert match is not None
+    assert match.component == component
+
+
+@pytest.mark.asyncio
+async def test_an_ordinary_tracker_gets_no_component_series(at: Any) -> None:
+    """One component: only the identity key is searched."""
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    series_eid = _tracker_eid(NOW, eik=derive_component_key(EIK, 1))
+    assert _hear(resolver, series_eid) is None
+
+    report = await _recover(resolver, [_identity()])
+
+    assert report["result"] == RESULT_NO_MATCH
+    assert report["component_series"] == 0
+    assert report["variants"] == 4
+
+
+@pytest.mark.asyncio
+async def test_anchor_of_one_candidate_key_survives_the_other_candidates() -> None:
+    """Several work items per device: only the anchor's own key gets its windows."""
+    resolver = _new_resolver()
+    resolver._clock_anchors[REGISTRY_ID] = _anchor()
+
+    items = resolver._collect_work_items(
+        [_identity(identity_key=OTHER_EIK), _identity()], now_unix=NOW
+    )
+
+    assert [item.clock_anchor_epoch for item in items] == [None, _anchor().epoch]
+    assert resolver._clock_anchors == {REGISTRY_ID: _anchor()}
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
 
 
 # ---------------------------------------------------------------------------
@@ -576,7 +1098,9 @@ async def test_only_unmatched_advertisements_become_targets(at: Any) -> None:
     shifted = _tracker_eid(NOW)
     assert _hear(resolver, shifted) is None
     assert _hear(resolver, shifted) is None
-    assert resolver._unresolved_eids.targets(float(NOW)) == {shifted: float(NOW)}
+    assert resolver._unresolved_eids.targets(float(NOW)) == {
+        shifted: HeardEid(float(NOW), None, len(shifted))
+    }
 
 
 @pytest.mark.asyncio
@@ -586,10 +1110,12 @@ async def test_stop_forgets_targets_and_keeps_the_stored_anchors(at: Any) -> Non
     resolver = _new_resolver(anchor_store=store)
     await resolver._async_load_clock_anchors()
     resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
+    resolver._matched_eids.note(_tracker_eid(NOW, eik=OTHER_EIK), float(NOW))
 
     resolver.stop()
 
     assert len(resolver._unresolved_eids) == 0
+    assert len(resolver._matched_eids) == 0
     assert resolver._clock_anchors == {}
     assert store.payload == [_anchor().to_dict()]
     assert store.saves == 0
@@ -825,9 +1351,7 @@ async def test_later_search_replaces_the_anchor(at: Any) -> None:
     resolver = _new_resolver()
     await resolver.async_refresh(wait=True)
     assert _hear(resolver, _tracker_eid(NOW)) is None
-    assert (await resolver.async_recover_beacon_clock(_identity()))[
-        "result"
-    ] == RESULT_MATCH
+    assert (await _recover(resolver, [_identity()]))["result"] == RESULT_MATCH
     first_epoch = resolver._clock_anchors[REGISTRY_ID].epoch
 
     # Ten days on the clock has fallen another two days behind.
@@ -836,7 +1360,7 @@ async def test_later_search_replaces_the_anchor(at: Any) -> None:
     new_lag = LAG + 2 * DAY
     assert _hear(resolver, _tracker_eid(NOW + 10 * DAY, lag=new_lag)) is None
 
-    report = await resolver.async_recover_beacon_clock(_identity())
+    report = await _recover(resolver, [_identity()])
 
     assert report["result"] == RESULT_MATCH
     assert report["resolvable_now"] is True
@@ -882,7 +1406,7 @@ async def test_stored_anchor_holds_a_fingerprint_not_the_key(at: Any) -> None:
     resolver = _new_resolver(anchor_store=store)
     await resolver.async_refresh(wait=True)
     assert _hear(resolver, _tracker_eid(NOW)) is None
-    await resolver.async_recover_beacon_clock(_identity())
+    await _recover(resolver, [_identity()])
     await resolver.hass.drain()  # type: ignore[attr-defined]
 
     assert store.payload == [resolver._clock_anchors[REGISTRY_ID].to_dict()]

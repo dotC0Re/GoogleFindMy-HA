@@ -486,7 +486,7 @@
     },
     "recover_beacon_clock": {
       "name": "Beacon-Uhr wiederfinden",
-      "description": "Findet die Uhr eines Trackers, der per Bluetooth gehört, aber nie zugeordnet wird, etwa weil ein Batteriewechsel seine Uhr zurückgestellt hat. Vergleicht die Anzeigen, die zu keinem Gerät gepasst haben, mit dem Schlüssel dieses Trackers und merkt sich bei einem Treffer die Uhr, damit die lokale Bluetooth-Zuordnung wieder funktioniert. Sendet nichts, läuft nur bei Aufruf und belastet die CPU bis zu 5 Minuten; nur für Administratoren.",
+      "description": "Findet die Uhr eines Trackers, der per Bluetooth gehört, aber nie zugeordnet wird, weil seine Uhr zurückgefallen ist (Batteriewechsel) oder seinem Kopplungsdatum vorausläuft. Vergleicht die Anzeigen, die zu keinem Gerät gepasst haben, mit den Schlüsseln dieses Trackers und merkt sich bei einem Treffer die Uhr, damit die lokale Bluetooth-Zuordnung wieder funktioniert. Sendet nichts, läuft nur bei Aufruf und belastet die CPU bis zu 5 Minuten, wenn du kein anderes Zeitbudget setzt; nur für Administratoren.",
       "fields": {
         "device_id": {
           "name": "Gerät",
@@ -495,6 +495,22 @@
         "listen_seconds": {
           "name": "Erst zuhören (optional)",
           "description": "Sekunden, die vor der Suche gewartet wird, 0 bis 600, damit in dieser Zeit gehörte Anzeigen als Ziele zählen. Nützlich kurz nach einem Start, wenn noch wenig gehört wurde."
+        },
+        "ahead_days": {
+          "name": "Voraus suchen (optional)",
+          "description": "Wie viele Tage über die erwartete Uhr hinaus gesucht wird, 0 bis 49711. Rückwärts reicht die Suche immer bis null. Die Vorgabe von 1095 Tagen (drei Jahre) deckt einen Tracker ab, der seine Uhr beim erneuten Koppeln behalten hat; 49711 deckt jede mögliche Uhr ab und dauert am längsten."
+        },
+        "time_budget_seconds": {
+          "name": "Zeitbudget (optional)",
+          "description": "Sekunden, die die Suche laufen darf, 10 bis 14400. Zuerst werden die Uhren probiert, die der erwarteten am nächsten liegen; läuft die Zeit ab, ist der wahrscheinliche Teil schon durchsucht."
+        },
+        "min_rssi": {
+          "name": "Mindest-Signalstärke (optional)",
+          "description": "Nur Anzeigen, die mindestens mit dieser Signalstärke gehört wurden, werden gesucht, -127 bis 0 dBm. Halte den Tracker direkt an einen Bluetooth-Scanner und setze etwa -50, um andere Tracker auszuschließen. Leer lassen, um nach allem Gehörten zu suchen."
+        },
+        "include_matched": {
+          "name": "Zugeordnete Anzeigen einbeziehen (optional)",
+          "description": "Sucht auch unter den Anzeigen, die einem Gerät zugeordnet wurden. Eine Probe der Suche selbst: Für einen Tracker, der normal zugeordnet wird, ist das Ergebnis ein Treffer mit einem Versatz nahe null, und es wird nichts gespeichert."
         }
       }
     },

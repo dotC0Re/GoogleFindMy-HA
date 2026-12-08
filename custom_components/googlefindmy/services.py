@@ -77,6 +77,12 @@ from .coordinator.helpers.registry import (
     read_device_ownership,
     resolve_device_by_identifiers,
 )
+from .eid_clock_recovery import (
+    SEARCH_AHEAD_DEFAULT_DAYS,
+    SEARCH_AHEAD_MAX_DAYS,
+    SEARCH_TIME_BUDGET_MAX_S,
+    SEARCH_TIME_BUDGET_S,
+)
 from .eid_resolver import (
     CLOCK_RECOVERY_BUSY,
     CLOCK_RECOVERY_MAX_LISTEN_S,
@@ -151,6 +157,10 @@ _READ_BEACON_STATE_SCHEMA = vol.Schema(
 # Time limit for obtaining the identity key before a beacon clock search;
 # the same default ``read_beacon_state`` uses for its key lookup.
 _CLOCK_RECOVERY_KEY_TIMEOUT_S = 45.0
+# Shortest search budget the action accepts, and the weakest signal strength
+# a Bluetooth controller reports (dBm).
+_CLOCK_RECOVERY_MIN_BUDGET_S = 10
+_RSSI_MIN_DBM = -127
 _RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
     {
         vol.Required("device_id"): str,
@@ -159,6 +169,20 @@ _RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
             vol.Range(min=0, max=CLOCK_RECOVERY_MAX_LISTEN_S),
             vol.Coerce(int),
         ),
+        # How far past the expected counter the search reaches; the maximum
+        # covers the whole 32-bit counter.
+        vol.Optional("ahead_days", default=SEARCH_AHEAD_DEFAULT_DAYS): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=SEARCH_AHEAD_MAX_DAYS)
+        ),
+        vol.Optional("time_budget_seconds", default=int(SEARCH_TIME_BUDGET_S)): vol.All(
+            vol.Coerce(int),
+            vol.Range(min=_CLOCK_RECOVERY_MIN_BUDGET_S, max=SEARCH_TIME_BUDGET_MAX_S),
+        ),
+        # No default: without it every heard advertisement is a target.
+        vol.Optional("min_rssi"): vol.All(
+            vol.Coerce(int), vol.Range(min=_RSSI_MIN_DBM, max=0)
+        ),
+        vol.Optional("include_matched", default=False): vol.Boolean(),
     }
 )
 
@@ -898,17 +922,25 @@ async def _async_authorize_device_call(
         raise Unauthorized(context=call.context, permission=POLICY_CONTROL)
 
 
-def _active_device_identity(coordinator: Any, canonical_id: str) -> Any | None:
-    """Return the coordinator's identity record of one device, or ``None``.
+def _active_device_identities(coordinator: Any, canonical_id: str) -> list[Any]:
+    """Return the coordinator's identity records of one device.
 
+    One record per candidate identity key, so a device can have several.
     Compared by the last segment of the canonical id, because a caller may
     hold the id with or without its account prefix.
     """
     wanted = canonical_id.rsplit(":", 1)[-1]
-    for item in coordinator.get_active_device_identities():
-        if str(item.canonical_id).rsplit(":", 1)[-1] == wanted:
-            return item
-    return None
+    return [
+        item
+        for item in coordinator.get_active_device_identities()
+        if str(item.canonical_id).rsplit(":", 1)[-1] == wanted
+    ]
+
+
+def _active_device_identity(coordinator: Any, canonical_id: str) -> Any | None:
+    """Return the first identity record of one device, or ``None``."""
+    identities = _active_device_identities(coordinator, canonical_id)
+    return identities[0] if identities else None
 
 
 def _decrypt_account_key(owner_key: bytes, blob: bytes) -> bytes:
@@ -1912,9 +1944,11 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
 
         The work and the report are the resolver's
         (``GoogleFindMyEIDResolver.async_recover_beacon_clock``); this handler
-        resolves the device, obtains its identity key through the resolver's
-        own key path and turns the two outcomes that carry no report into
-        translated errors. Nothing is sent to the tracker or to Google.
+        resolves the device, obtains its identity keys through the resolver's
+        own key path (every candidate key the device carries, as the resolver
+        builds its lookup from all of them) and turns the two outcomes that
+        carry no report into translated errors. Nothing is sent to the
+        tracker or to Google.
         """
         await _async_authorize_device_call(hass, call, call.data.get("device_id"), ctx)
         runtime, canonical_id = await _resolve_runtime_for_device_id(
@@ -1928,15 +1962,15 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         resolver = hass.data.get(DOMAIN, {}).get(DATA_EID_RESOLVER)
         if coordinator is None or resolver is None:
             raise unavailable
-        identity = _active_device_identity(coordinator, canonical_id)
-        if identity is None:
+        identities = _active_device_identities(coordinator, canonical_id)
+        if not identities:
             raise unavailable
         # Whatever the crypto or network layer raises stays out of the
         # response and the log; only its class is recorded.
         try:
             async with asyncio.timeout(_CLOCK_RECOVERY_KEY_TIMEOUT_S):
                 normalized = await resolver._normalize_identities(
-                    [identity], cache=getattr(coordinator, "cache", None)
+                    identities, cache=getattr(coordinator, "cache", None)
                 )
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("EIK not usable: %s", type(err).__name__)
@@ -1945,7 +1979,12 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
             raise unavailable
 
         report: dict[str, Any] = await resolver.async_recover_beacon_clock(
-            normalized[0], listen_seconds=call.data["listen_seconds"]
+            normalized,
+            listen_seconds=call.data["listen_seconds"],
+            ahead_days=call.data["ahead_days"],
+            time_budget_seconds=call.data["time_budget_seconds"],
+            min_rssi=call.data.get("min_rssi"),
+            include_matched=call.data["include_matched"],
         )
         outcome = report.get("result")
         if outcome == CLOCK_RECOVERY_NO_EIK:

@@ -248,12 +248,13 @@ read_beacon_state:
 recover_beacon_clock:
   name: Recover Beacon Clock
   description: >-
-    Finds the clock of a tracker that is heard over Bluetooth but never matched, for
-    example after a battery change set its clock back. Compares the advertisements that
-    matched no device with this tracker's key and remembers the clock on a match, so
-    that local Bluetooth attribution works again. It sends nothing, neither to the
-    tracker nor to Google, and it runs only when you call it. Administrators only.
-    The search loads the CPU for up to 5 minutes.
+    Finds the clock of a tracker that is heard over Bluetooth but never matched, because
+    its clock fell behind (a battery change) or runs ahead of its pairing date. Compares
+    the advertisements that matched no device with this tracker's keys and remembers the
+    clock on a match, so that local Bluetooth attribution works again. It sends nothing,
+    neither to the tracker nor to Google, and it runs only when you call it.
+    Administrators only. The search loads the CPU for up to 5 minutes unless you set
+    another time budget.
   fields:
     device_id:
       name: Device
@@ -276,6 +277,58 @@ recover_beacon_clock:
           max: 600
           mode: box
           unit_of_measurement: s
+    ahead_days:
+      name: Search ahead (optional)
+      description: >-
+        How many days past the expected clock the search reaches, 0 to 49711. The search
+        always reaches back to zero. The default of 1095 days (three years) covers a
+        tracker that kept its clock when it was paired anew; 49711 covers every possible
+        clock and takes the longest.
+      required: false
+      default: 1095
+      selector:
+        number:
+          min: 0
+          max: 49711
+          mode: box
+          unit_of_measurement: d
+    time_budget_seconds:
+      name: Time budget (optional)
+      description: >-
+        Seconds the search may run, 10 to 14400. It tries the clocks nearest to the
+        expected one first, so a search that runs out of time has covered the likely
+        part.
+      required: false
+      default: 300
+      selector:
+        number:
+          min: 10
+          max: 14400
+          mode: box
+          unit_of_measurement: s
+    min_rssi:
+      name: Minimum signal strength (optional)
+      description: >-
+        Only advertisements heard at this signal strength or stronger are searched for,
+        -127 to 0 dBm. Hold the tracker next to a Bluetooth scanner and set about -50 to
+        leave other trackers out. Leave empty to search for everything that was heard.
+      required: false
+      selector:
+        number:
+          min: -127
+          max: 0
+          mode: box
+          unit_of_measurement: dBm
+    include_matched:
+      name: Include matched advertisements (optional)
+      description: >-
+        Also search among the advertisements that were matched to a device. A check of
+        the search itself: for a tracker that is matched normally the result is a match
+        with an offset near zero, and nothing is stored.
+      required: false
+      default: false
+      selector:
+        boolean:
 
 trigger_device_refresh:
   name: Trigger device refresh
