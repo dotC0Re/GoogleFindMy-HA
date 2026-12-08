@@ -43,7 +43,7 @@ the tracker is attributed over Bluetooth again (confirmed the same day).
 The fourth commit lets the next search start at the stored anchors and at
 a counter given with the call.
 
-What the branch adds (four commits on top of `main`, see `COMMITS` below):
+What the branch adds (nine commits on top of `main`, see `COMMITS` below):
 
 * Action `googlefindmy.recover_beacon_clock` (administrators only, returns a
   response, sends nothing). It compares the advertisements that matched no
@@ -83,6 +83,17 @@ What the branch adds (four commits on top of `main`, see `COMMITS` below):
   covered the same width around every centre. The response lists the
   centres (`centres`) and names the one a match was found from
   (`centre_source`).
+* Automatic search (`clock_auto_search.py`, commits five to eight), behind
+  the config entry option `automatic_clock_search`, on by default. One
+  search per event: after a pairing date that is new to the installation
+  and at most 30 days old, and for a device that was matched before, is
+  silent for 3 hours, is placed inside `zone.home` by an own report at most
+  1 hour old and is heard unmatched. A tracker that is away does not raise
+  the second event. A search covers the whole counter with a budget of two
+  hours; a match writes one WARNING record, a search that finds nothing
+  raises a fixable repair issue per device whose fix flow requests exactly
+  one more search. Documentation: `docs/FMDN.md` S3.3.1, "Automatic
+  search".
 
 State:
 
@@ -97,6 +108,7 @@ State:
 | Key material check | Done 2026-12-08 (third commit); live call open |
 | Third live test | Done 2026-12-08: `match` by a search of the whole counter; attribution over Bluetooth confirmed |
 | Search at a hint and at stored anchors | Done 2026-12-08 (fourth commit); live call open |
+| Automatic search, repair issue, option | Done 2026-12-08 (commits five to nine); live test open |
 | Pull request to `upstream` | Open; only after a successful live test and explicit approval |
 
 COMMITS:
@@ -105,6 +117,10 @@ COMMITS:
 * `0021f737691233e508fe13b737ab2411aec14aae` (`feat(eid_resolver): search a beacon clock ahead and verify the search`)
 * `b8d25585ec4d7147fc8d01c5a1e56386ffeb1d3d` (`feat(services): add a read-only check of a tracker's key material`)
 * `8f9731688210a88618461994e89ff6ad1e3e39f4` (`feat(eid_resolver): start a beacon clock search at a hint and at stored anchors`)
+* `2cb7e04227962fd930394d28c9f02a88d23db8c0` (`feat(eid_resolver): search a beacon clock once after a new pairing date`)
+* `d5e0b2bff1f7b9fddf541d7dd44dd8e440ad399f` (`feat(repairs): offer one more beacon clock search when none found a clock`)
+* `c42faf7796d9d91edc9ad7b34eb863cc7a852987` (`feat(eid_resolver): search a beacon clock when a tracker is silent at home`)
+* `2315c905bcc191f1709151213998e2f7072b3772` (`docs: describe the automatic beacon clock search`)
 
 Local check results for the second commit (2026-12-08, Python 3.14.10, Home
 Assistant 2026.10.4 from `poetry.lock`):
@@ -134,18 +150,32 @@ Local check results for the fourth commit (2026-12-08, same environment):
 | `python -m ruff check .` and `ruff format --check .` | clean |
 | codespell, bandit, translation sync and placeholder check | passed |
 
+Local check results for commits five to nine (2026-12-08, same environment):
+
+| Check | Result |
+|:--|:--|
+| `python -m pytest --cov -q` | 14796 passed, 31 skipped, 1 failed (a guard against ad-hoc config entry stubs in tests; the new test file built its entry by hand); total coverage 87.91 % (floor 80 %). The test file now uses the shared helper and was rerun with the guard (71 passed); the full suite was not rerun after that change. |
+| `python -m mypy --strict --install-types --non-interactive custom_components/googlefindmy tests script` | no issues in 784 source files |
+| `python -m ruff check .` and `ruff format --check .` | clean |
+| codespell, translation sync and placeholder check | passed |
+
 Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`,
 and for the key check a live call (whether the device list returns the
 derived keys and field 29 for a given tracker is not measured), and for the
 fourth commit a live call (whether further trackers stand near the counter
-of the first is not measured).
+of the first is not measured). The automatic search ran against test
+doubles only: no live event, no real repair issue in the Repairs UI, and
+the options dialog was not opened in a running Home Assistant.
 
 ## Decisions
 
 | Date | Decision | Reason |
 |:--|:--|:--|
 | 2026-12-07 | Own fork, pull request to `jleinenbach`, live test of the fork before the pull request. | The fix has to be shown to work on real trackers first. |
-| 2026-12-07 | First version is the action only. No automatic search; if one is built later, as an option that is off by default. | Decide after the live test shows the assumption holds. |
+| 2026-12-07 | First version is the action only. No automatic search; if one is built later, as an option that is off by default. | Decide after the live test shows the assumption holds. Superseded 2026-12-08. |
+| 2026-12-08 | One automatic search per event, option on by default, a repeat only on request through a repair issue. | Decision of the household after the live match: a shifted clock is otherwise found only when somebody notices the tracker and calls the action. |
+| 2026-12-08 | A `pair_date` event counts a device the installation does not know yet as "no date remembered", limited to pairing dates of the last 30 days. | A tracker that is provisioned anew usually gets a new id, so "the date of a known device changed" would rarely happen; the age limit keeps a first start from searching for every device. |
+| 2026-12-08 | The presence check of the `silent` event fails closed and applies to that event only. | An absent tracker must not raise it. For `pair_date` no presence is known without location polling; the limit is documented. |
 | 2026-12-07 | Search range is `now - pair_date + 1 day` down to 0. | Covers a clock that resumed at a saved value, one that restarted at 0, and one that runs somewhat fast. Superseded 2026-12-08. |
 | 2026-12-08 | Search nearest to the expectation first, down to 0 and three years ahead by default; reach and time budget are options. | The first live test found nothing behind; a clock that keeps counting across a new provisioning lies ahead. Three years are about 92 000 windows, about a minute on the live host. |
 | 2026-12-08 | The search thread sleeps briefly every 2 ms of work. | A search may now run for an hour; without the pauses every event loop wake-up waits about 5 ms for the interpreter lock (measured), with them 0.4 ms, for 13 % of the search rate. |
@@ -155,7 +185,9 @@ of the first is not measured).
 
 ## Not done, on purpose
 
-* No automatic trigger for the search.
+* No automatic repeat of a search that found nothing; one more only on
+  request through the repair issue.
+* No presence check for the `pair_date` event (see Decisions).
 * The rotation periods 900 s and 3600 s of the phone heuristic are not
   searched; the resolver does not build them for a tracker either.
 * Which tracker model keeps its clock across a new provisioning is not
