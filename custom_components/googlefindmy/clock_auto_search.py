@@ -44,7 +44,8 @@ DEBUG and without a repair issue: a repair issue says that a search ran and
 found nothing, never that none could run.
 
 A search covers the whole counter, nearest to the stored clock anchors and to
-the expectation first. It ends an event either way: a match stores the clock
+the expectation first. Its start writes one INFO record with the device id,
+the trigger and the number of targets, since its end may be hours away. It ends an event either way: a match stores the clock
 anchor (the resolver does) and writes one WARNING record; a search that finds
 nothing marks the event as not found and raises a repair issue for the device
 (``beacon_clock_not_found_<device id>``), and nothing searches again for it on
@@ -583,10 +584,24 @@ class BeaconClockAutoSearch:
         ]
         if not ready:
             return
-        if self._resolver.clock_search_target_count() <= 0:
+        targets = self._resolver.clock_search_target_count()
+        if targets <= 0:
             # Nothing was heard that matched no device: nothing to compare.
             return
         _created, registry_id = min(ready)
+        event = self._records[registry_id].event
+        # INFO, like the end without a match: a search runs for up to
+        # AUTO_SEARCH_TIME_BUDGET_S and keeps a CPU core busy, and the
+        # record of its end may be hours away.
+        _LOGGER.info(
+            "Automatic beacon clock search started for device %s "
+            "(trigger=%s%s, targets=%s, budget=%ss)",
+            registry_id,
+            event.trigger if event is not None else None,
+            ", requested again" if event is not None and event.retry else "",
+            targets,
+            int(AUTO_SEARCH_TIME_BUDGET_S),
+        )
         self._search_task = self.hass.async_create_background_task(
             self._async_search(registry_id, list(identities[registry_id])),
             name="googlefindmy_clock_auto_search",

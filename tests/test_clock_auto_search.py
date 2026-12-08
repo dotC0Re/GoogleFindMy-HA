@@ -603,6 +603,27 @@ async def test_a_found_clock_closes_the_event_with_one_warning(
 
 
 @pytest.mark.asyncio
+async def test_the_start_of_a_search_is_logged_at_info(
+    harness: _Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=MODULE_LOGGER)
+    await harness.raised()
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S - 1)
+    assert caplog.records == []
+
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
+    started = [r for r in caplog.records if "started" in r.getMessage()]
+    assert len(started) == 1
+    assert started[0].levelno == logging.INFO
+    message = started[0].getMessage()
+    assert DEVICE in message
+    assert f"trigger={TRIGGER_PAIR_DATE}," in message
+    assert "requested again" not in message
+    assert EIK.hex() not in caplog.text
+    await harness.finish()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("result", [RESULT_NO_MATCH, RESULT_TIME_BUDGET_EXHAUSTED])
 async def test_a_search_that_finds_nothing_is_not_repeated(
     harness: _Harness, result: str
