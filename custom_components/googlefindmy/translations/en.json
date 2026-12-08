@@ -971,6 +971,21 @@
       "title": "Owner key version missing from the account vault",
       "description": "A tracker needs owner key version {required_version}, but Google serves version {current_version} and the key vault of this Google account did not hold this version when the login tool last read it. Versions in the bundle: {bundle_versions}.\n\nGoogle may add this version to the vault later; only a login run after that can fetch it. To try again, run the login tool (Docker login helper or `main.py`) and import the new `secrets.json`. If the tool still keeps a `secrets.json` from an earlier login, delete that file first or start the tool with `--reauth` (Docker login helper: `GFMY_ARGS=--reauth`); otherwise it reuses the file and does not read the key vault again. Until then the tracker's locations stay unavailable, unless Google starts serving version {required_version}. This issue disappears once the tracker can be decrypted again. Other trackers are not affected."
     },
+    "beacon_clock_not_found": {
+      "title": "No beacon clock found for {device}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Search the beacon clock of {device} again",
+            "description": "The automatic search compared the Bluetooth advertisements that matched no device with the keys of **{device}** and found no clock that fits within its time budget. The tracker is therefore still not attributed over Bluetooth.\n\nThis happens when the advertisements that were heard came from other trackers and {device} itself was out of range. Hold the tracker next to a Bluetooth scanner of Home Assistant and select **Submit** to search once more. The search starts when advertisements are heard, may load one CPU core for up to two hours and sends nothing.\n\nThis repair closes when the clock is found."
+          }
+        },
+        "abort": {
+          "search_requested": "One more search was requested. It starts as soon as advertisements that match no device are heard and waits for them for at most 48 hours. This repair stays open until the clock is found.",
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+        }
+      }
+    },
     "automatic_polling_default_off": {
       "title": "Automatic location polling is now off for trackers you have not turned on",
       "fix_flow": {

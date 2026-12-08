@@ -1383,6 +1383,9 @@ def frozen_attributes_issue_id(entry_id: str) -> str:
 # update that turned automatic location polling off for trackers without a
 # stored choice. It stays until the user confirms it or the entry goes away.
 ISSUE_AUTOMATIC_POLLING_DEFAULT_OFF_KEY: str = "automatic_polling_default_off"
+# Repair issue of an automatic beacon clock search that found nothing; one per
+# device, fixable: the fix flow requests one more search (``repairs.py``).
+ISSUE_BEACON_CLOCK_NOT_FOUND_KEY: str = "beacon_clock_not_found"
 
 
 def automatic_polling_notice_issue_id(entry_id: str) -> str:
@@ -1635,6 +1638,7 @@ __all__ = [
     "is_owner_key_version_issue_for",
     "frozen_attributes_issue_id",
     "ISSUE_AUTOMATIC_POLLING_DEFAULT_OFF_KEY",
+    "ISSUE_BEACON_CLOCK_NOT_FOUND_KEY",
     "automatic_polling_notice_issue_id",
     "TRANSLATION_KEY_TRACKER_ATTRIBUTES_FROZEN",
     "TRANSLATION_KEY_TRACKER_ATTRIBUTES_FROZEN_NO_AUTOMATIONS",

@@ -971,6 +971,21 @@
       "title": "Versione della chiave del proprietario assente dall'archivio dell'account",
       "description": "Un tracker richiede la versione {required_version} della chiave del proprietario, ma Google fornisce la versione {current_version} e l'archivio delle chiavi di questo account Google non conteneva questa versione quando lo strumento di accesso lo ha letto l'ultima volta. Versioni nel bundle: {bundle_versions}.\n\nGoogle potrebbe aggiungere questa versione all'archivio in seguito; solo un accesso successivo potrà recuperarla. Per riprovare, esegui lo strumento di accesso (assistente di accesso Docker o `main.py`) e importa il nuovo `secrets.json`. Se lo strumento conserva ancora un `secrets.json` di un accesso precedente, elimina prima quel file oppure avvia lo strumento con `--reauth` (assistente di accesso Docker: `GFMY_ARGS=--reauth`); altrimenti riutilizza il file e non rilegge l'archivio delle chiavi. Fino ad allora le posizioni del tracker restano non disponibili, a meno che Google non inizi a fornire la versione {required_version}. Questa segnalazione scompare non appena il tracker può essere di nuovo decifrato. Gli altri tracker non sono interessati."
     },
+    "beacon_clock_not_found": {
+      "title": "No beacon clock found for {device}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Search the beacon clock of {device} again",
+            "description": "The automatic search compared the Bluetooth advertisements that matched no device with the keys of **{device}** and found no clock that fits within its time budget. The tracker is therefore still not attributed over Bluetooth.\n\nThis happens when the advertisements that were heard came from other trackers and {device} itself was out of range. Hold the tracker next to a Bluetooth scanner of Home Assistant and select **Submit** to search once more. The search starts when advertisements are heard, may load one CPU core for up to two hours and sends nothing.\n\nThis repair closes when the clock is found."
+          }
+        },
+        "abort": {
+          "search_requested": "One more search was requested. It starts as soon as advertisements that match no device are heard and waits for them for at most 48 hours. This repair stays open until the clock is found.",
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+        }
+      }
+    },
     "automatic_polling_default_off": {
       "title": "Il polling automatico della posizione ora è disattivato per i tracker che non hai attivato",
       "fix_flow": {

@@ -971,6 +971,21 @@
       "title": "Eigentümerschlüssel-Version fehlt im Tresor des Kontos",
       "description": "Ein Tracker braucht die Eigentümerschlüssel-Version {required_version}, aber Google liefert Version {current_version}, und der Schlüsseltresor dieses Google-Kontos enthielt diese Version nicht, als das Login-Werkzeug ihn zuletzt gelesen hat. Versionen im Bundle: {bundle_versions}.\n\nGoogle kann diese Version später im Tresor ablegen; erst ein Login-Lauf danach kann sie holen. Für einen neuen Versuch führe das Login-Werkzeug aus (Docker-Login-Helfer oder `main.py`) und importiere die neue `secrets.json`. Liegt beim Werkzeug noch eine `secrets.json` aus einer früheren Anmeldung, lösche diese Datei vorher oder starte das Werkzeug mit `--reauth` (Docker-Login-Helfer: `GFMY_ARGS=--reauth`); sonst verwendet es die Datei weiter und liest den Schlüsseltresor nicht erneut. Bis dahin bleiben die Standorte des Trackers nicht verfügbar, außer Google liefert Version {required_version}. Diese Meldung verschwindet, sobald der Tracker wieder entschlüsselt werden kann. Andere Tracker sind nicht betroffen."
     },
+    "beacon_clock_not_found": {
+      "title": "Keine Beacon-Uhr für {device} gefunden",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Beacon-Uhr von {device} erneut suchen",
+            "description": "Die automatische Suche hat die Bluetooth-Anzeigen, die zu keinem Gerät gepasst haben, mit den Schlüsseln von **{device}** verglichen und in ihrem Zeitbudget keine passende Uhr gefunden. Der Tracker wird deshalb weiterhin nicht per Bluetooth zugeordnet.\n\nDas passiert, wenn die gehörten Anzeigen von anderen Trackern stammten und {device} selbst außer Reichweite war. Halte den Tracker an einen Bluetooth-Scanner von Home Assistant und wähle **Absenden**, um einmal neu zu suchen. Die Suche beginnt, sobald Anzeigen gehört werden, kann einen CPU-Kern bis zu zwei Stunden belasten und sendet nichts.\n\nDieser Eintrag schließt sich, wenn die Uhr gefunden ist."
+          }
+        },
+        "abort": {
+          "search_requested": "Eine weitere Suche wurde angefordert. Die Suche beginnt, sobald Anzeigen gehört werden, die zu keinem Gerät passen, und wartet höchstens 48 Stunden darauf. Dieser Eintrag bleibt offen, bis die Uhr gefunden ist.",
+          "integration_not_loaded": "Die Integration ist nicht geladen, deshalb kann keine Suche angefordert werden. Lade die Integration und versuche es erneut."
+        }
+      }
+    },
     "automatic_polling_default_off": {
       "title": "Automatische Standortabfragen sind jetzt für Tracker aus, die du nicht eingeschaltet hast",
       "fix_flow": {

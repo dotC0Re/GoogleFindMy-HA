@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from custom_components.googlefindmy import clock_auto_search
+from custom_components.googlefindmy import clock_auto_search, repairs
 from custom_components.googlefindmy.clock_auto_search import (
     AUTO_SEARCH_AHEAD_DAYS,
     AUTO_SEARCH_GRACE_S,
@@ -26,7 +26,11 @@ from custom_components.googlefindmy.clock_auto_search import (
     pair_date_raises_event,
     records_from_stored,
 )
-from custom_components.googlefindmy.const import OPT_AUTOMATIC_CLOCK_SEARCH
+from custom_components.googlefindmy.const import (
+    DATA_CLOCK_AUTO_SEARCH,
+    DOMAIN,
+    OPT_AUTOMATIC_CLOCK_SEARCH,
+)
 from custom_components.googlefindmy.coordinator.main import DeviceIdentity
 from custom_components.googlefindmy.eid_clock_recovery import (
     RESULT_MATCH,
@@ -134,6 +138,30 @@ class _Harness:
             return _unsub
 
         monkeypatch.setattr(clock_auto_search, "Store", _Store)
+        # The issue registry and the device registry, as far as they are used.
+        self.issues: dict[str, dict[str, Any]] = {}
+        self.devices: dict[str, Any] = {
+            DEVICE: SimpleNamespace(name="Tracker one", name_by_user="Keys"),
+            OTHER: SimpleNamespace(name="Tracker two", name_by_user=None),
+        }
+
+        def _create_issue(
+            _hass: Any, domain: str, issue_id: str, **fields: Any
+        ) -> None:
+            assert domain == DOMAIN
+            self.issues[issue_id] = fields
+
+        def _delete_issue(_hass: Any, domain: str, issue_id: str) -> None:
+            assert domain == DOMAIN
+            self.issues.pop(issue_id, None)
+
+        monkeypatch.setattr(clock_auto_search.ir, "async_create_issue", _create_issue)
+        monkeypatch.setattr(clock_auto_search.ir, "async_delete_issue", _delete_issue)
+        monkeypatch.setattr(
+            clock_auto_search.dr,
+            "async_get",
+            lambda _hass: SimpleNamespace(async_get=self.devices.get),
+        )
         monkeypatch.setattr(clock_auto_search, "async_track_time_interval", _track)
 
         def _create(coro: Any, name: str | None = None) -> asyncio.Task[Any]:
@@ -147,9 +175,11 @@ class _Harness:
                 async_get_entry=lambda entry_id: entry if entry_id == ENTRY else None
             ),
             async_create_background_task=_create,
+            data={DOMAIN: {}},
         )
         self.resolver = _Resolver()
         self.search = BeaconClockAutoSearch(self.hass, self.resolver)
+        self.hass.data[DOMAIN][DATA_CLOCK_AUTO_SEARCH] = self.search
 
     async def tick(self, now: int) -> None:
         await self.search.async_tick(now=now)
@@ -159,6 +189,20 @@ class _Harness:
         outcomes = [await task for task in self.tasks]
         self.tasks.clear()
         return outcomes
+
+    async def not_found(self) -> int:
+        """Raise an event and let its search find nothing; return the time."""
+        self.resolver.report = {"result": RESULT_NO_MATCH}
+        await self.raised()
+        await self.tick(NOW + AUTO_SEARCH_GRACE_S)
+        assert await self.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+        return NOW + AUTO_SEARCH_GRACE_S
+
+    def flow(self, device_id: str | None = DEVICE) -> Any:
+        """Return the fix flow of the repair issue, bound to this ``hass``."""
+        flow = repairs.BeaconClockSearchRepairFlow(device_id)
+        flow.hass = self.hass  # normally injected by the repairs flow manager
+        return flow
 
     async def raised(self, now: int = NOW) -> None:
         """Start and let the device's pairing date raise an event at ``now``."""
@@ -219,6 +263,7 @@ async def test_a_new_pairing_date_raises_one_event_and_is_remembered(
                     "created": NOW,
                     "state": STATE_PENDING,
                     "pair_date": PAIR_DATE,
+                    "retry": False,
                 },
             }
         }
@@ -615,3 +660,217 @@ async def test_start_is_idempotent_and_stop_cancels_the_search(
     # The event was not closed by the cancelled search.
     event = harness.search.event_for(DEVICE)
     assert event is not None and event.state == STATE_PENDING
+
+
+# --- The repair issue ----------------------------------------------------------
+
+ISSUE_ID = f"beacon_clock_not_found_{DEVICE}"
+
+
+@pytest.mark.asyncio
+async def test_a_search_that_finds_nothing_raises_one_fixable_issue(
+    harness: _Harness,
+) -> None:
+    await harness.not_found()
+
+    assert set(harness.issues) == {ISSUE_ID}
+    issue = harness.issues[ISSUE_ID]
+    assert issue["is_fixable"] is True
+    assert issue["is_persistent"] is True
+    assert issue["severity"] is clock_auto_search.ir.IssueSeverity.WARNING
+    assert issue["translation_key"] == "beacon_clock_not_found"
+    # The Repairs UI names the device as the user does; the data carries the id.
+    assert issue["translation_placeholders"] == {"device": "Keys"}
+    assert issue["data"] == {"device_id": DEVICE}
+
+
+@pytest.mark.asyncio
+async def test_a_found_clock_raises_no_issue(harness: _Harness) -> None:
+    harness.resolver.report = {"result": RESULT_MATCH}
+    await harness.raised()
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
+    await harness.finish()
+    assert harness.issues == {}
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_requests_exactly_one_more_search(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    flow = harness.flow()
+
+    form = await flow.async_step_init()
+    assert form["type"] == "form" and form["step_id"] == "confirm"
+    assert form["description_placeholders"] == {"device": "Keys"}
+    assert len(harness.resolver.calls) == 1
+
+    # Requested: the issue stays open (abort), the search starts without a
+    # grace period because targets are there.
+    done = await flow.async_step_confirm({})
+    assert done["type"] == "abort" and done["reason"] == "search_requested"
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+    assert len(harness.resolver.calls) == 2
+    assert set(harness.issues) == {ISSUE_ID}
+
+    # Again nothing: not found once more, and nothing repeats it.
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.state, event.retry) == (STATE_NOT_FOUND, False)
+    for later in (60, 3600, AUTO_SEARCH_WAIT_LIMIT_S * 2):
+        await harness.tick(failed_at + later)
+    assert len(harness.resolver.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_requested_search_that_finds_the_clock_closes_the_issue(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    failed_at = await harness.not_found()
+    monkeypatch.setattr(clock_auto_search.time, "time", lambda: float(failed_at + 600))
+    harness.resolver.report = {"result": RESULT_MATCH, "offset_seconds": 5}
+
+    done = await harness.flow().async_step_confirm({})
+    assert done["reason"] == "search_requested"
+    assert await harness.finish() == [clock_auto_search.OUTCOME_FOUND]
+
+    assert harness.issues == {}
+    assert harness.search.event_for(DEVICE) is None
+
+
+@pytest.mark.asyncio
+async def test_a_requested_search_waits_for_targets_and_falls_back(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    harness.resolver.targets = 0
+    requested_at = failed_at + 600
+    assert await harness.search.async_request_retry(DEVICE, now=requested_at) is True
+
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.state, event.retry, event.created) == (
+        STATE_PENDING,
+        True,
+        requested_at,
+    )
+    # A second request while it waits changes nothing.
+    assert await harness.search.async_request_retry(DEVICE, now=requested_at + 60)
+    assert event.created == requested_at
+    assert len(harness.resolver.calls) == 1
+
+    # It could not run in time: as before the request, issue still open.
+    await harness.tick(requested_at + AUTO_SEARCH_WAIT_LIMIT_S + 1)
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.state, event.retry) == (STATE_NOT_FOUND, False)
+    assert set(harness.issues) == {ISSUE_ID}
+    assert len(harness.resolver.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_match_of_the_regular_lookup_closes_the_issue(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=failed_at + 60)
+    await harness.tick(failed_at + 120)
+
+    assert harness.issues == {}
+    assert harness.search.event_for(DEVICE) is None
+    assert _Store.payload["devices"][DEVICE]["event"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_new_provisioning_replaces_the_failed_event_and_its_issue(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    harness.resolver.identities = [_identity(pair_date=failed_at + 60)]
+    await harness.tick(failed_at + 120)
+
+    assert harness.issues == {}
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.state, event.pair_date) == (STATE_PENDING, failed_at + 60)
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_left_the_registry_takes_its_issue_along(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    # Merely absent from a refresh: kept.
+    harness.resolver.identities = []
+    await harness.tick(failed_at + 60)
+    assert set(harness.issues) == {ISSUE_ID}
+
+    del harness.devices[DEVICE]
+    await harness.tick(failed_at + 120)
+    assert harness.issues == {}
+    assert harness.search.event_for(DEVICE) is None
+    assert DEVICE not in _Store.payload["devices"]
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_dismisses_an_issue_with_nothing_left_to_repair(
+    harness: _Harness,
+) -> None:
+    await harness.search.async_start()
+    # No failed event for the device (found meanwhile, or never searched).
+    done = await harness.flow().async_step_confirm({})
+    assert done["type"] == "create_entry"
+    done = await harness.flow(None).async_step_confirm({})
+    assert done["type"] == "create_entry"
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_keeps_the_issue_while_the_integration_is_unloaded(
+    harness: _Harness,
+) -> None:
+    await harness.not_found()
+    harness.hass.data[DOMAIN].pop(DATA_CLOCK_AUTO_SEARCH)
+    done = await harness.flow().async_step_confirm({})
+    assert done["type"] == "abort" and done["reason"] == "integration_not_loaded"
+    assert len(harness.resolver.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_factory_maps_the_issue_to_its_flow() -> None:
+    flow = await repairs.async_create_fix_flow(
+        SimpleNamespace(), ISSUE_ID, {"device_id": DEVICE}
+    )
+    assert isinstance(flow, repairs.BeaconClockSearchRepairFlow)
+    assert flow._device_id == DEVICE
+    flow = await repairs.async_create_fix_flow(SimpleNamespace(), ISSUE_ID, None)
+    assert isinstance(flow, repairs.BeaconClockSearchRepairFlow)
+    assert flow._device_id is None
+
+
+def test_the_device_label_falls_back_to_the_id(harness: _Harness) -> None:
+    assert clock_auto_search.device_label(harness.hass, DEVICE) == "Keys"
+    assert clock_auto_search.device_label(harness.hass, OTHER) == "Tracker two"
+    assert clock_auto_search.device_label(harness.hass, "unknown") == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_the_issue_texts_exist_in_english_and_german() -> None:
+    import json  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    base = Path(clock_auto_search.__file__).parent
+    for name in ("strings.json", "translations/en.json", "translations/de.json"):
+        issue = json.loads((base / name).read_text(encoding="utf-8"))["issues"][
+            "beacon_clock_not_found"
+        ]
+        assert "{device}" in issue["title"]
+        flow = issue["fix_flow"]
+        assert "{device}" in flow["step"]["confirm"]["description"]
+        assert set(flow["abort"]) == {"search_requested", "integration_not_loaded"}
+    english = json.loads((base / "strings.json").read_text(encoding="utf-8"))
+    german = json.loads((base / "translations/de.json").read_text(encoding="utf-8"))
+    assert (
+        english["issues"]["beacon_clock_not_found"]["title"]
+        != german["issues"]["beacon_clock_not_found"]["title"]
+    )

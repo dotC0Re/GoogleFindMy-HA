@@ -971,6 +971,21 @@
       "title": "Falta la versión de la clave de propietario en el almacén de la cuenta",
       "description": "Un rastreador necesita la versión {required_version} de la clave de propietario, pero Google entrega la versión {current_version} y el almacén de claves de esta cuenta de Google no contenía esta versión cuando la herramienta de inicio de sesión lo leyó por última vez. Versiones en el paquete: {bundle_versions}.\n\nGoogle puede añadir esta versión al almacén más adelante; solo un inicio de sesión posterior podrá obtenerla. Para intentarlo de nuevo, ejecuta la herramienta de inicio de sesión (asistente de inicio de sesión de Docker o `main.py`) e importa el nuevo `secrets.json`. Si la herramienta todavía conserva un `secrets.json` de un inicio de sesión anterior, elimina primero ese archivo o inicia la herramienta con `--reauth` (asistente de inicio de sesión de Docker: `GFMY_ARGS=--reauth`); de lo contrario, reutiliza el archivo y no vuelve a leer el almacén de claves. Hasta entonces, las ubicaciones del rastreador seguirán sin estar disponibles, salvo que Google empiece a entregar la versión {required_version}. Este aviso desaparece en cuanto el rastreador pueda volver a descifrarse. Los demás rastreadores no se ven afectados."
     },
+    "beacon_clock_not_found": {
+      "title": "No beacon clock found for {device}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Search the beacon clock of {device} again",
+            "description": "The automatic search compared the Bluetooth advertisements that matched no device with the keys of **{device}** and found no clock that fits within its time budget. The tracker is therefore still not attributed over Bluetooth.\n\nThis happens when the advertisements that were heard came from other trackers and {device} itself was out of range. Hold the tracker next to a Bluetooth scanner of Home Assistant and select **Submit** to search once more. The search starts when advertisements are heard, may load one CPU core for up to two hours and sends nothing.\n\nThis repair closes when the clock is found."
+          }
+        },
+        "abort": {
+          "search_requested": "One more search was requested. It starts as soon as advertisements that match no device are heard and waits for them for at most 48 hours. This repair stays open until the clock is found.",
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+        }
+      }
+    },
     "automatic_polling_default_off": {
       "title": "El sondeo automático de ubicación ahora está desactivado para los rastreadores que no has activado",
       "fix_flow": {

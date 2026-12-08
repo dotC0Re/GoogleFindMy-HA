@@ -971,6 +971,21 @@
       "title": "גרסת מפתח הבעלים חסרה בכספת החשבון",
       "description": "עוקב זקוק לגרסה {required_version} של מפתח הבעלים, אך Google מספקת את גרסה {current_version}, וכספת המפתחות של חשבון Google זה לא הכילה גרסה זו כאשר כלי ההתחברות קרא אותה לאחרונה. הגרסאות בחבילה: {bundle_versions}.\n\nGoogle עשויה להוסיף גרסה זו לכספת מאוחר יותר; רק הרצת התחברות לאחר מכן תוכל להביא אותה. כדי לנסות שוב, הרץ את כלי ההתחברות (מסייע ההתחברות של Docker או `main.py`) וייבא את קובץ `secrets.json` החדש. אם אצל הכלי עדיין שמור קובץ `secrets.json` מהתחברות קודמת, מחק קודם את הקובץ או הפעל את הכלי עם `--reauth` (מסייע ההתחברות של Docker: `GFMY_ARGS=--reauth`); אחרת הכלי ישתמש שוב בקובץ ולא יקרא שוב את כספת המפתחות. עד אז מיקומי העוקב יישארו לא זמינים, אלא אם Google תתחיל לספק את גרסה {required_version}. התראה זו תיעלם ברגע שניתן יהיה לפענח את העוקב שוב. עוקבים אחרים אינם מושפעים."
     },
+    "beacon_clock_not_found": {
+      "title": "No beacon clock found for {device}",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Search the beacon clock of {device} again",
+            "description": "The automatic search compared the Bluetooth advertisements that matched no device with the keys of **{device}** and found no clock that fits within its time budget. The tracker is therefore still not attributed over Bluetooth.\n\nThis happens when the advertisements that were heard came from other trackers and {device} itself was out of range. Hold the tracker next to a Bluetooth scanner of Home Assistant and select **Submit** to search once more. The search starts when advertisements are heard, may load one CPU core for up to two hours and sends nothing.\n\nThis repair closes when the clock is found."
+          }
+        },
+        "abort": {
+          "search_requested": "One more search was requested. It starts as soon as advertisements that match no device are heard and waits for them for at most 48 hours. This repair stays open until the clock is found.",
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+        }
+      }
+    },
     "automatic_polling_default_off": {
       "title": "סריקת מיקום אוטומטית כבויה כעת עבור עוקבים שלא הופעלו",
       "fix_flow": {

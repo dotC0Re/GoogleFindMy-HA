@@ -27,8 +27,13 @@ without a log record above DEBUG and without a repair issue.
 A search covers the whole counter, nearest to the stored clock anchors and to
 the expectation first. It ends an event either way: a match stores the clock
 anchor (the resolver does) and writes one WARNING record; a search that finds
-nothing marks the event as not found, and nothing searches again for it on
-its own. What is remembered per device, the pairing date last seen and the
+nothing marks the event as not found and raises a repair issue for the device
+(``beacon_clock_not_found_<device id>``), and nothing searches again for it on
+its own. The fix flow of the issue requests exactly one more search
+(``async_request_retry``); it skips the grace period, waits for targets like
+any other and, if it cannot run in time, falls back to "not found" with the
+issue still open. The issue closes when the clock is found, by a search or by
+the regular lookup, and when the device leaves the registry. What is remembered per device, the pairing date last seen and the
 open event, is kept in a store of its own so that a restart neither repeats
 nor loses an event.
 
@@ -56,12 +61,15 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 
 from .const import (
     DEFAULT_AUTOMATIC_CLOCK_SEARCH,
     DOMAIN,
+    ISSUE_BEACON_CLOCK_NOT_FOUND_KEY,
     OPT_AUTOMATIC_CLOCK_SEARCH,
 )
 from .eid_clock_recovery import (
@@ -111,6 +119,9 @@ OUTCOME_FOUND: Final = "found"
 OUTCOME_NOT_FOUND: Final = "not_found"
 OUTCOME_DEFERRED: Final = "deferred"
 
+# A requested search that could not run in time: back to "not found".
+_REASON_RETRY_EXPIRED: Final = "requested search waited too long"
+
 
 class _Sighting(Protocol):
     """The part of ``ConfirmedSighting`` this module reads."""
@@ -156,12 +167,15 @@ class SearchEvent:
         state: ``STATE_PENDING`` until a search ended; ``STATE_NOT_FOUND``
             after one that found nothing. A found clock removes the event.
         pair_date: Pairing date the device reported when the event was raised.
+        retry: The pending search was requested through the repair issue.
+            ``created`` is then the second of the request.
     """
 
     trigger: str
     created: int
     state: str = STATE_PENDING
     pair_date: int | None = None
+    retry: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         """Return the stored form."""
@@ -170,6 +184,7 @@ class SearchEvent:
             "created": self.created,
             "state": self.state,
             "pair_date": self.pair_date,
+            "retry": self.retry,
         }
 
 
@@ -215,7 +230,26 @@ def _event_from_stored(raw: object) -> SearchEvent | None:
         created=created,
         state=str(state),
         pair_date=_positive_int(raw.get("pair_date")),
+        retry=raw.get("retry") is True,
     )
+
+
+def beacon_clock_not_found_issue_id(registry_id: str) -> str:
+    """Return the id of the repair issue for a device whose clock was not found."""
+    return f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_{registry_id}"
+
+
+def device_label(hass: HomeAssistant, registry_id: str) -> str:
+    """Return the name the user knows a device by, for the repair issue.
+
+    For the Repairs UI only: a log record names the device by its id.
+    """
+    try:
+        device = dr.async_get(hass).async_get(registry_id)
+    except (AttributeError, KeyError, TypeError):
+        device = None
+    name = getattr(device, "name_by_user", None) or getattr(device, "name", None)
+    return name if isinstance(name, str) and name else registry_id
 
 
 def records_from_stored(raw: object) -> dict[str, DeviceRecord]:
@@ -343,7 +377,8 @@ class BeaconClockAutoSearch:
             return
         now_s = int(time.time() if now is None else now)
         identities = self._resolver.clock_search_identities()
-        changed = self._note_identities(identities, now_s)
+        changed = self._prune_records(identities)
+        changed |= self._note_identities(identities, now_s)
         changed |= self._settle_events(identities, now_s)
         if changed:
             await self._async_save()
@@ -385,6 +420,8 @@ class BeaconClockAutoSearch:
             ):
                 continue
             # A new provisioning replaces whatever was open for the old one.
+            if record.event is not None:
+                self._clear_issue(registry_id)
             record.event = SearchEvent(
                 trigger=TRIGGER_PAIR_DATE, created=now_s, pair_date=pair_date
             )
@@ -402,13 +439,19 @@ class BeaconClockAutoSearch:
         changed = False
         for registry_id, record in self._records.items():
             event = record.event
-            if event is None or event.state != STATE_PENDING:
+            if event is None:
                 continue
             reason = self._settle_reason(registry_id, event, identities, now_s)
             if reason is None:
                 continue
-            record.event = None
             changed = True
+            if reason == _REASON_RETRY_EXPIRED:
+                # The requested search could not run: as before the request.
+                event.state = STATE_NOT_FOUND
+                event.retry = False
+            else:
+                record.event = None
+                self._clear_issue(registry_id)
             _LOGGER.debug(
                 "Automatic clock search: event of device %s dropped (%s)",
                 registry_id,
@@ -423,13 +466,19 @@ class BeaconClockAutoSearch:
         identities: Mapping[str, Sequence[DeviceIdentity]],
         now_s: int,
     ) -> str | None:
-        """Return why a pending event needs no search, ``None`` if it still does."""
+        """Return why an event is over, ``None`` if it stands as it is.
+
+        A failed event stands until the device is matched; a pending one
+        also ends when it waited too long or was switched off.
+        """
         sighting = self._resolver.last_confirmed_sighting(registry_id)
         since = event.pair_date if event.pair_date is not None else event.created
         if sighting is not None and sighting.observed_at >= since:
             return "matched by the regular lookup"
+        if event.state != STATE_PENDING:
+            return None
         if now_s - event.created > AUTO_SEARCH_WAIT_LIMIT_S:
-            return "waited too long"
+            return _REASON_RETRY_EXPIRED if event.retry else "waited too long"
         device_identities = identities.get(registry_id)
         if device_identities and not self._entry_enabled(
             getattr(device_identities[0], "config_entry_id", None)
@@ -448,7 +497,10 @@ class BeaconClockAutoSearch:
             for registry_id, record in self._records.items()
             if record.event is not None
             and record.event.state == STATE_PENDING
-            and now_s - record.event.created >= AUTO_SEARCH_GRACE_S
+            and (
+                record.event.retry
+                or now_s - record.event.created >= AUTO_SEARCH_GRACE_S
+            )
             and identities.get(registry_id)
         ]
         if not ready:
@@ -498,6 +550,7 @@ class BeaconClockAutoSearch:
         result = report.get("result")
         if result == RESULT_MATCH:
             record.event = None
+            self._clear_issue(registry_id)
             await self._async_save()
             # WARNING on purpose: the tracker was not attributed until now,
             # and this record is the only notice that it is again.
@@ -513,6 +566,8 @@ class BeaconClockAutoSearch:
             return OUTCOME_FOUND
         if result in (RESULT_NO_MATCH, RESULT_TIME_BUDGET_EXHAUSTED):
             event.state = STATE_NOT_FOUND
+            event.retry = False
+            self._raise_issue(registry_id)
             await self._async_save()
             _LOGGER.info(
                 "Automatic beacon clock search found no clock for device %s "
@@ -529,6 +584,108 @@ class BeaconClockAutoSearch:
             "Automatic clock search for device %s deferred: %s", registry_id, result
         )
         return OUTCOME_DEFERRED
+
+    # ------------------------------------------------------------------
+    # The repair issue and the search it requests
+    # ------------------------------------------------------------------
+
+    async def async_request_retry(
+        self, registry_id: str, *, now: float | None = None
+    ) -> bool:
+        """Request one more search for a device whose clock was not found.
+
+        Called by the fix flow of the repair issue. The event becomes
+        pending again without a grace period and is searched like any
+        other: when targets were heard and no search runs.
+
+        Args:
+            registry_id: Home Assistant device registry id of the device.
+            now: Wall-clock time, for tests; the current time otherwise.
+
+        Returns:
+            ``True`` if a search is requested now or was already; ``False``
+            if the device has no failed event, so that nothing is left to
+            repair.
+        """
+        event = self.event_for(registry_id)
+        if event is None:
+            return False
+        if event.state == STATE_NOT_FOUND:
+            event.state = STATE_PENDING
+            event.retry = True
+            event.created = int(time.time() if now is None else now)
+            await self._async_save()
+            _LOGGER.debug(
+                "Automatic clock search: one more search requested for device %s",
+                registry_id,
+            )
+        await self.async_tick(now=now)
+        return True
+
+    def _raise_issue(self, registry_id: str) -> None:
+        """Create the repair issue of a device whose clock was not found."""
+        try:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                beacon_clock_not_found_issue_id(registry_id),
+                is_fixable=True,
+                # The failed event outlives a restart, so its issue does too.
+                is_persistent=True,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_BEACON_CLOCK_NOT_FOUND_KEY,
+                translation_placeholders={
+                    "device": device_label(self.hass, registry_id)
+                },
+                data={"device_id": registry_id},
+            )
+        except Exception as err:  # noqa: BLE001 - the event state stands without it
+            _LOGGER.debug(
+                "Repair issue for device %s could not be created: %s",
+                registry_id,
+                type(err).__name__,
+            )
+
+    def _clear_issue(self, registry_id: str) -> None:
+        """Delete the repair issue of a device, if there is one."""
+        try:
+            ir.async_delete_issue(
+                self.hass, DOMAIN, beacon_clock_not_found_issue_id(registry_id)
+            )
+        except Exception as err:  # noqa: BLE001 - nothing depends on the delete
+            _LOGGER.debug(
+                "Repair issue for device %s could not be deleted: %s",
+                registry_id,
+                type(err).__name__,
+            )
+
+    def _prune_records(
+        self, identities: Mapping[str, Sequence[DeviceIdentity]]
+    ) -> bool:
+        """Forget the devices that left the device registry, with their issue.
+
+        A device that is merely absent from this refresh is kept: its config
+        entry may be unloaded or its key may not decrypt for a moment.
+        """
+        absent = [
+            registry_id
+            for registry_id in self._records
+            if registry_id not in identities
+        ]
+        if not absent:
+            return False
+        try:
+            registry = dr.async_get(self.hass)
+        except (AttributeError, KeyError, TypeError):
+            # No device registry (shutdown, a test double): nothing is judged.
+            return False
+        changed = False
+        for registry_id in absent:
+            if registry.async_get(registry_id) is None:
+                if self._records.pop(registry_id).event is not None:
+                    self._clear_issue(registry_id)
+                changed = True
+        return changed
 
     # ------------------------------------------------------------------
     # Persistence
