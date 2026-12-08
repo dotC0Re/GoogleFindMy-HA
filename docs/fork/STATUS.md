@@ -33,7 +33,7 @@ pairing date resolve. Current hypothesis, not measured: such a tracker keeps
 counting across a new provisioning, so its clock runs ahead of the pairing
 date by its age. The second commit searches there.
 
-What the branch adds (two commits on top of `main`, see `COMMITS` below):
+What the branch adds (three commits on top of `main`, see `COMMITS` below):
 
 * Action `googlefindmy.recover_beacon_clock` (administrators only, returns a
   response, sends nothing). It compares the advertisements that matched no
@@ -53,6 +53,18 @@ What the branch adds (two commits on top of `main`, see `COMMITS` below):
   becomes a time basis `clock_anchor` beside `pair_date`; the regular
   lookup and lock take over from there.
 * Documentation: `docs/FMDN.md` section S3.3.1.
+* Action `googlefindmy.check_device_keys` (administrators only, returns a
+  response, reads only; third commit). Second live test: `no_match` over
+  the default reach, so the next question is whether the resolver uses the
+  identity key Google stores. The action reads the three places the
+  coordinator takes a device's keys from (`cache`, `live`, `last`), decrypts
+  the encrypted identity key each carries and reports whether they agree
+  with each other and with the resolver. With `refresh: true` it also reads
+  a device list fetched for that call, compares the stored ring, recovery
+  and unwanted tracking protection keys with those the decrypted identity
+  key yields, and describes `keyRotationInformation` by counts, lengths and
+  dates. The response holds truth values, counts, dates and four-character
+  fingerprints, never a key. Documentation: `docs/FMDN.md` section S14.
 
 State:
 
@@ -63,13 +75,15 @@ State:
 | Search ahead, target check, cross-check | Done 2026-12-08 (second commit) |
 | Implementation, tests, local checks | Done 2026-12-07 and 2026-12-08 (results below) |
 | Pushed to `origin` | Done |
-| Second live test | Open |
+| Second live test | Done 2026-12-08: `no_match` over the default reach |
+| Key material check | Done 2026-12-08 (third commit); live call open |
 | Pull request to `upstream` | Open; only after a successful live test and explicit approval |
 
 COMMITS:
 
 * `210205c791ca9f2c48db3ff93844cf11106e385c` (`feat(eid_resolver): recover a tracker's shifted beacon clock`)
 * `0021f737691233e508fe13b737ab2411aec14aae` (`feat(eid_resolver): search a beacon clock ahead and verify the search`)
+* `b8d25585ec4d7147fc8d01c5a1e56386ffeb1d3d` (`feat(services): add a read-only check of a tracker's key material`)
 
 Local check results for the second commit (2026-12-08, Python 3.14.10, Home
 Assistant 2026.10.4 from `poetry.lock`):
@@ -81,7 +95,18 @@ Assistant 2026.10.4 from `poetry.lock`):
 | `python -m ruff check .` and `ruff format --check .` | clean |
 | ruff, codespell, bandit, doctoc, translation sync and placeholder check, run one by one | passed |
 
-Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`.
+Local check results for the third commit (2026-12-08, same environment):
+
+| Check | Result |
+|:--|:--|
+| `python -m pytest --cov -q` | 14699 passed, 31 skipped, 1 failed (a guard that lists the modules allowed to set `ownerKeyVersion` on a message; the check builds a local registration for the decrypt path); total coverage 87.82 % (floor 80 %). The module was added to the guard's list with its reason and that test file rerun together with the new tests (154 passed); the full suite was not rerun after that change. |
+| `python -m mypy --strict --install-types --non-interactive custom_components/googlefindmy tests script` | no issues in 782 source files |
+| `python -m ruff check .` and `ruff format --check .` | clean |
+| codespell, bandit, translation sync and placeholder check | passed |
+
+Not checked: Home Assistant 2026.11.x, real trackers, the CI of `upstream`,
+and for the key check a live call (whether the device list returns the
+derived keys and field 29 for a given tracker is not measured).
 
 ## Decisions
 
