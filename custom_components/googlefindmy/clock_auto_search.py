@@ -26,15 +26,22 @@ An event is not a search yet. It waits, in this order:
 1. for ``AUTO_SEARCH_GRACE_S`` after it was raised, so that the regular
    lookup can match the tracker first. A match at or after the pairing date
    settles the event without a search: the clock is where it is expected.
-   A ``silent`` event skips this wait, the lookup had hours; it is searched
-   only while the device is still present at home, and a match after it
-   was raised settles it.
-2. for advertisements that matched no device. Without them a search has
+   A ``silent`` event skips this wait, the lookup had hours, and a match
+   after it was raised settles it.
+2. for the device to be present at home, by the check that raises
+   ``silent``: a fresh own report inside ``zone.home``. A tracker that is
+   away is not searched, whatever else is heard meanwhile; its event waits
+   for the return.
+3. for advertisements that matched no device. Without them a search has
    nothing to compare, and a tracker that is not in range is not searched.
-3. for a running search to end. One search runs at a time.
+4. for a running search to end. One search runs at a time.
 
-An event that waits longer than ``AUTO_SEARCH_WAIT_LIMIT_S`` is dropped
-without a log record above DEBUG and without a repair issue.
+No event waits for ever. A ``pair_date`` event waits for as long as its
+pairing date would still raise it (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S`` after
+that date), a ``silent`` event for ``AUTO_SEARCH_WAIT_LIMIT_S`` after it was
+raised. An event that waited longer is dropped without a log record above
+DEBUG and without a repair issue: a repair issue says that a search ran and
+found nothing, never that none could run.
 
 A search covers the whole counter, nearest to the stored clock anchors and to
 the expectation first. It ends an event either way: a match stores the clock
@@ -52,13 +59,14 @@ nor loses an event.
 Limits, stated because they follow from what the module can know:
 
 * Whether the advertisements that matched no device come from the tracker of
-  the event is not known before the search; a neighbour's tracker in range
-  is enough to start it. The grace period and the recency of the pairing
-  date keep such searches rare for ``pair_date``, they do not rule them out;
-  only ``silent`` knows that its tracker is at home.
+  the event is not known before the search. Presence says that the tracker
+  is at home, not that it is the one heard: with the tracker at home but out
+  of reach of every scanner, a neighbour's tracker in range is enough to
+  start a search that cannot find it.
 * Presence rests on the cloud position. With automatic location polling off
-  for a device (the default) no fresh own report arrives, and ``silent``
-  never fires for it.
+  for a device (the default) no fresh own report arrives unless something
+  else locates the device, and neither event leads to a search for it:
+  ``silent`` never fires, ``pair_date`` waits and expires.
 * The config entry option ``automatic_clock_search`` (on by default) switches
   the events of that entry's devices off. The action is not affected.
 
@@ -115,7 +123,9 @@ AUTO_SEARCH_PAIR_DATE_MAX_AGE_S: Final = 30 * 86400
 # Time the regular lookup gets to match the tracker before a search starts.
 AUTO_SEARCH_GRACE_S: Final = 30 * 60
 
-# An event that could not be searched for this long is dropped.
+# A ``silent`` event and a requested search that could not be searched for
+# this long are over. A ``pair_date`` event waits for as long as its pairing
+# date is recent instead (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S``).
 AUTO_SEARCH_WAIT_LIMIT_S: Final = 48 * 3600
 
 # The whole counter fits: 4 194 304 windows took 35 minutes per identity key
@@ -272,6 +282,28 @@ def _event_from_stored(raw: object) -> SearchEvent | None:
         pair_date=_positive_int(raw.get("pair_date")),
         retry=raw.get("retry") is True,
     )
+
+
+def _wait_over(event: SearchEvent, now_s: int) -> str | None:
+    """Return why a pending event waited too long, ``None`` while it may wait.
+
+    How long is too long depends on what waits. A ``pair_date`` event waits
+    for its tracker to come home, which may take weeks, so it stands for as
+    long as its pairing date would still raise it. A ``silent`` event was
+    raised at home, and a requested search was asked for by somebody who is
+    waiting; both get ``AUTO_SEARCH_WAIT_LIMIT_S``.
+    """
+    if event.retry:
+        if now_s - event.created > AUTO_SEARCH_WAIT_LIMIT_S:
+            return _REASON_RETRY_EXPIRED
+        return None
+    if event.trigger == TRIGGER_PAIR_DATE and event.pair_date is not None:
+        if now_s - event.pair_date > AUTO_SEARCH_PAIR_DATE_MAX_AGE_S:
+            return "pairing date no longer recent"
+        return None
+    if now_s - event.created > AUTO_SEARCH_WAIT_LIMIT_S:
+        return "waited too long"
+    return None
 
 
 def beacon_clock_not_found_issue_id(registry_id: str) -> str:
@@ -516,7 +548,8 @@ class BeaconClockAutoSearch:
         """Return why an event is over, ``None`` if it stands as it is.
 
         A failed event stands until the device is matched; a pending one
-        also ends when it waited too long or was switched off.
+        also ends when it waited too long (``_wait_over``) or was switched
+        off.
         """
         sighting = self._resolver.last_confirmed_sighting(registry_id)
         since = event.pair_date if event.pair_date is not None else event.created
@@ -524,8 +557,9 @@ class BeaconClockAutoSearch:
             return "matched by the regular lookup"
         if event.state != STATE_PENDING:
             return None
-        if now_s - event.created > AUTO_SEARCH_WAIT_LIMIT_S:
-            return _REASON_RETRY_EXPIRED if event.retry else "waited too long"
+        waited = _wait_over(event, now_s)
+        if waited is not None:
+            return waited
         device_identities = identities.get(registry_id)
         if device_identities and not self._entry_enabled(
             getattr(device_identities[0], "config_entry_id", None)
@@ -563,15 +597,19 @@ class BeaconClockAutoSearch:
     ) -> bool:
         """Return whether a pending event may be searched now.
 
-        A requested search is: the user asked for it. A ``silent`` event is
-        while its device is still present at home. Any other waits for the
-        grace period.
+        A requested search is: the user asked for it, and says where the
+        tracker is by asking. Any other is only while its device is present
+        at home, so that a tracker that is away is never searched; a
+        ``pair_date`` event waits for the grace period first.
         """
         if event.retry:
             return True
-        if event.trigger == TRIGGER_SILENT:
-            return self._present_at_home(identity, now_s)
-        return now_s - event.created >= AUTO_SEARCH_GRACE_S
+        if (
+            event.trigger != TRIGGER_SILENT
+            and now_s - event.created < AUTO_SEARCH_GRACE_S
+        ):
+            return False
+        return self._present_at_home(identity, now_s)
 
     # ------------------------------------------------------------------
     # Silent although present

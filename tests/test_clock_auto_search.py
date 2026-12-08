@@ -7,7 +7,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Final
 
 import pytest
 
@@ -125,6 +125,18 @@ class _Resolver:
         return dict(self.report)
 
 
+def _home_row(seen: int, **overrides: Any) -> dict[str, Any]:
+    """Return a cloud row: an own report of ``seen`` inside the home zone."""
+    return {
+        "latitude": HOME[0] + 0.0002,
+        "longitude": HOME[1],
+        "last_seen": seen,
+        "is_own_report": True,
+        "is_network_report": False,
+        **overrides,
+    }
+
+
 class _Harness:
     """The automatic search on doubles, with a clock the test moves."""
 
@@ -134,7 +146,13 @@ class _Harness:
         self.unsubscribed = 0
         self.intervals: list[Any] = []
         # Cloud rows per Google device id, and the zones Home Assistant knows.
+        # A device without a row of its own is at home by a report of a
+        # minute ago, so that a test about something else does not have to
+        # place it; ``everybody_home = False`` leaves such a device without
+        # any cloud position.
         self.rows: dict[str, Any] = {}
+        self.everybody_home = True
+        self.clock = NOW
         self.zones: dict[str, Any] = {
             "zone.home": SimpleNamespace(
                 attributes={
@@ -203,21 +221,23 @@ class _Harness:
 
     def get_device_location_data(self, device_id: str) -> Any:
         """Coordinator double: the cached cloud row of a device."""
-        return self.rows.get(device_id)
+        row = self.rows.get(device_id)
+        if row is None and self.everybody_home:
+            return _home_row(self.clock - 60)
+        return row
 
     def at_home(self, seen: int, registry_id: str = DEVICE, **overrides: Any) -> None:
         """Let the cloud place a device at home by an own report of ``seen``."""
-        self.rows[registry_id] = {
-            "latitude": HOME[0] + 0.0002,
-            "longitude": HOME[1],
-            "last_seen": seen,
-            "is_own_report": True,
-            "is_network_report": False,
-            **overrides,
-        }
+        self.rows[registry_id] = _home_row(seen, **overrides)
+
+    def away(self, now: int, registry_id: str = DEVICE) -> None:
+        """Let the cloud place a device outside the home zone, freshly."""
+        self.rows[registry_id] = _home_row(now - 60, latitude=HOME[0] + 0.01)
 
     async def silent(self) -> int:
         """A device matched before, then silent for long enough; return now."""
+        # Presence is the subject here: only a row the test sets counts.
+        self.everybody_home = False
         self.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
         self.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW - 60)
         await self.search.async_start()
@@ -226,6 +246,7 @@ class _Harness:
         return NOW + AUTO_SEARCH_SILENT_AFTER_S
 
     async def tick(self, now: int) -> None:
+        self.clock = now
         await self.search.async_tick(now=now)
 
     async def finish(self) -> list[Any]:
@@ -397,19 +418,113 @@ async def test_without_targets_the_event_waits_and_then_expires_silently(
     harness.resolver.targets = 0
     await harness.raised()
 
-    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
-    await harness.tick(NOW + AUTO_SEARCH_WAIT_LIMIT_S)
-    assert harness.search.event_for(DEVICE) is not None
+    # It waits for as long as its pairing date is recent, not for 48 hours.
+    last = PAIR_DATE + AUTO_SEARCH_PAIR_DATE_MAX_AGE_S
+    for now in (NOW + AUTO_SEARCH_GRACE_S, NOW + AUTO_SEARCH_WAIT_LIMIT_S + 1, last):
+        await harness.tick(now)
+        assert harness.search.event_for(DEVICE) is not None
     assert harness.resolver.calls == []
 
-    await harness.tick(NOW + AUTO_SEARCH_WAIT_LIMIT_S + 1)
+    await harness.tick(last + 1)
     assert harness.search.event_for(DEVICE) is None
     assert harness.resolver.calls == []
-    # Dropped without a record above DEBUG.
+    # Dropped without a record above DEBUG and without a repair issue.
     assert caplog.records == []
+    assert harness.issues == {}
     # And it does not come back for the same pairing date.
-    await harness.tick(NOW + AUTO_SEARCH_WAIT_LIMIT_S + 120)
+    await harness.tick(last + 120)
     assert harness.search.event_for(DEVICE) is None
+
+
+_ABSENT_ROWS: Final = [
+    pytest.param(None, id="no cloud position"),
+    pytest.param({"latitude": HOME[0] + 0.01}, id="outside the home zone"),
+    pytest.param({"age": AUTO_SEARCH_PRESENCE_MAX_AGE_S + 1}, id="old report"),
+    pytest.param({"age": -60}, id="report from the future"),
+    pytest.param({"is_own_report": False}, id="not an own report"),
+    pytest.param({"is_network_report": True}, id="report of the network"),
+    pytest.param({"latitude": None}, id="no coordinates"),
+    pytest.param({"last_seen": None}, id="no time"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", _ABSENT_ROWS)
+async def test_an_absent_tracker_is_not_searched_after_a_new_pairing_date(
+    harness: _Harness, row: dict[str, Any] | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger=MODULE_LOGGER)
+    harness.everybody_home = False
+    await harness.raised()
+
+    # Foreign advertisements are in range the whole time, the grace period is
+    # over, and the tracker of the event is away: for minutes, for days, and
+    # until its pairing date is no longer recent.
+    last = PAIR_DATE + AUTO_SEARCH_PAIR_DATE_MAX_AGE_S
+    for now in (NOW + AUTO_SEARCH_GRACE_S, NOW + 5 * DAY, last):
+        if row is not None:
+            overrides = dict(row)
+            harness.at_home(now - overrides.pop("age", 600), **overrides)
+        await harness.tick(now)
+        assert harness.search.event_for(DEVICE) is not None
+
+    await harness.tick(last + 1)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+    assert harness.issues == {}
+    assert caplog.records == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_pairing_date_is_searched_after_the_return_home(
+    harness: _Harness,
+) -> None:
+    harness.everybody_home = False
+    harness.resolver.report = {"result": RESULT_MATCH}
+    await harness.raised()
+    for now in (NOW + AUTO_SEARCH_GRACE_S, NOW + 3 * DAY):
+        harness.away(now)
+        await harness.tick(now)
+    assert harness.resolver.calls == []
+    assert harness.issues == {}
+
+    back = NOW + 3 * DAY + 3600
+    harness.at_home(back - 600)
+    await harness.tick(back)
+    assert await harness.finish() == [clock_auto_search.OUTCOME_FOUND]
+    assert len(harness.resolver.calls) == 1
+    assert harness.search.event_for(DEVICE) is None
+
+
+@pytest.mark.asyncio
+async def test_at_home_the_grace_period_still_comes_first(harness: _Harness) -> None:
+    harness.everybody_home = False
+    await harness.raised()
+    harness.at_home(NOW + AUTO_SEARCH_GRACE_S - 120)
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S - 60)
+    assert harness.resolver.calls == []
+
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
+    await harness.finish()
+    assert len(harness.resolver.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_issue_needs_a_search_at_home_that_found_nothing(
+    harness: _Harness,
+) -> None:
+    harness.everybody_home = False
+    harness.resolver.report = {"result": RESULT_NO_MATCH}
+    await harness.raised()
+    harness.away(NOW + AUTO_SEARCH_GRACE_S)
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
+    assert harness.issues == {}
+
+    back = NOW + DAY
+    harness.at_home(back - 600)
+    await harness.tick(back)
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+    assert set(harness.issues) == {ISSUE_ID}
 
 
 @pytest.mark.asyncio
@@ -958,19 +1073,7 @@ async def test_not_yet_silent_long_enough_raises_nothing(harness: _Harness) -> N
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(None, id="no cloud position"),
-        pytest.param({"latitude": HOME[0] + 0.01}, id="outside the home zone"),
-        pytest.param({"age": AUTO_SEARCH_PRESENCE_MAX_AGE_S + 1}, id="old report"),
-        pytest.param({"age": -60}, id="report from the future"),
-        pytest.param({"is_own_report": False}, id="not an own report"),
-        pytest.param({"is_network_report": True}, id="report of the network"),
-        pytest.param({"latitude": None}, id="no coordinates"),
-        pytest.param({"last_seen": None}, id="no time"),
-    ],
-)
+@pytest.mark.parametrize("row", _ABSENT_ROWS)
 async def test_an_absent_tracker_never_raises_an_event(
     harness: _Harness, row: dict[str, Any] | None
 ) -> None:
