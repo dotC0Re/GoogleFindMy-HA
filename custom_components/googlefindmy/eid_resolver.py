@@ -5951,10 +5951,22 @@ class GoogleFindMyEIDResolver:
             grouped.setdefault(identity.registry_id, []).append(identity)
         return grouped
 
-    def clock_search_target_count(self) -> int:
-        """Return how many heard EIDs matched no device and are still fresh."""
+    def clock_search_target_count(self, min_rssi: int | None = None) -> int:
+        """Return how many heard EIDs matched no device and are still fresh.
+
+        Args:
+            min_rssi: If set, count only those heard at this signal strength
+                (dBm) or stronger, as the search with the same filter does.
+        """
         self._ensure_cache_defaults()
-        return len(self._unresolved_eids.targets(time.time()))
+        targets = self._unresolved_eids.targets(time.time())
+        if min_rssi is None:
+            return len(targets)
+        return sum(
+            1
+            for heard in targets.values()
+            if heard.rssi is not None and heard.rssi >= min_rssi
+        )
 
     @property
     def clock_search_running(self) -> bool:

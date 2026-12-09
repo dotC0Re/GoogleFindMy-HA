@@ -303,7 +303,7 @@
           "accuracy_gate_enabled": "Gdy opcja jest włączona (domyślnie), przychodząca lokalizacja jest odrzucana, jeśli leży wyraźnie poza okręgiem niepewności pozycji w pamięci podręcznej, jest co najmniej czterokrotnie mniej dokładna niż ona, ma dokładność gorszą niż 200 m, a ta zapisana pozycja jest jednocześnie wiarygodna i wciąż świeża. Nic nie jest odrzucane bez lepszej alternatywy: niedokładna lokalizacja jest zawsze przyjmowana przy zimnym starcie oraz wtedy, gdy zapisana pozycja jest niewiarygodna lub przestarzała. Dzięki temu szeroki raport z sieci nie przesuwa lokalizatora i nie powoduje, że Home Assistant błędnie zgłasza go jako w domu, ponieważ traktuje promień dokładności jako tolerancję strefy. Wyłącz tę opcję tylko wtedy, gdy podejrzewasz, że to ona powoduje problem. Czujnik 'Odrzucona niedokładna lokalizacja' urządzenia pokazuje odrzuconą lokalizację, dopóki nie zostanie zaakceptowana równie nowa lub nowsza lokalizacja, odrzucona lokalizacja nie przekroczy progu nieaktualności albo integracja nie zostanie ponownie załadowana (jak przy ponownym uruchomieniu Home Assistant); przez resztę czasu czujnik pokazuje stan nieznany, co jest normalne.",
           "outlier_hold_enabled": "Gdy opcja jest włączona (domyślnie), pojedynczy raport z sieci jest wstrzymywany zamiast wyświetlany, jeśli jest mniej dokładny niż 75 m, co najmniej czterokrotnie mniej dokładny niż bieżąca pozycja, leży nie dalej niż dziesięciokrotność jego własnej niedokładności i wyprowadziłby lokalizator ze strefy, w której się znajduje. Decyduje następny raport: jeśli również leży poza tą strefą, jest wyświetlany, a wstrzymany raport jest odrzucany; jeśli wrócił do strefy, wstrzymany raport jest odrzucany. Jeśli w ciągu 30 minut nie nadejdzie żaden raport, wstrzymany raport jest wyświetlany, a czujnik 'Stan wstrzymania' urządzenia oznacza go jako niepotwierdzony do czasu następnego raportu. Raporty samego urządzenia nigdy nie są wstrzymywane, a opcja 'Odrzucaj niedokładną lokalizację, która wyparłaby lepszą' pozostaje bez zmian. Gdy zmienisz dowolne ustawienie, także wyłączając tę opcję, wstrzymany raport zostanie odrzucony.",
           "delete_caches_on_remove": "Usuwa buforowane tokeny i metadane urządzeń podczas usuwania tego wpisu.",
-          "automatic_clock_search": "When enabled (default), the integration searches a tracker's beacon clock once without a call: after Google reports a new pairing date for it, and when it was matched over Bluetooth before, reports from home, and is heard but no longer matched. The search may load one CPU core for up to two hours. It sends nothing and runs once per event; if it finds nothing, a repair entry offers to search again. When disabled, only the action googlefindmy.recover_beacon_clock searches.",
+          "automatic_clock_search": "Gdy włączone (domyślnie), integracja krótko (około 30 sekund) wyszukuje zegar beacona lokalizatora po tym, jak Google zgłosi dla niego nową datę parowania, a lokalizator zgłasza się z domu, ale nie jest przypisywany przez Bluetooth. Jeśli nic nie znajdzie, naprawa prosi o umieszczenie lokalizatora obok skanera Bluetooth; dopiero Twoje potwierdzenie uruchamia pełne wyszukiwanie, które może obciążać jeden rdzeń procesora do dwóch godzin. Żadne wyszukiwanie niczego nie wysyła ani nie powtarza się samo. Gdy wyłączone, wyszukuje tylko akcja googlefindmy.recover_beacon_clock.",
           "map_view_token_expiration": "Po włączeniu tokeny widoku mapy wygasają po 1 tygodniu. Po wyłączeniu (domyślnie) nie wygasają.",
           "map_view_enabled": "Domyślnie włączone. Po wyłączeniu żądania widoku mapy są odrzucane jak przy nieprawidłowym tokenie, a linki urządzeń są usuwane. Nie unieważnia istniejących linków; jeśli link mógł wyciec, użyj 'Włącz wygasanie tokenu widoku mapy' (do dwóch tygodni, jeśli było już włączone).",
           "contributor_mode": "Wybierz, jak urządzenie współpracuje z siecią Google (domyślnie Wszystkie obszary w trybie crowdsourcingu lub tylko obszary o dużym ruchu).",
@@ -972,16 +972,31 @@
       "description": "Lokalizator wymaga wersji {required_version} klucza właściciela, ale Google udostępnia wersję {current_version}, a sejf kluczy tego konta Google nie zawierał tej wersji, gdy narzędzie logowania ostatnio go odczytało. Wersje w pakiecie: {bundle_versions}.\n\nGoogle może później dodać tę wersję do sejfu; dopiero logowanie po tym czasie może ją pobrać. Aby spróbować ponownie, uruchom narzędzie logowania (pomocnik logowania Docker lub `main.py`) i zaimportuj nowy plik `secrets.json`. Jeśli narzędzie nadal przechowuje plik `secrets.json` z wcześniejszego logowania, najpierw usuń ten plik lub uruchom narzędzie z opcją `--reauth` (pomocnik logowania Docker: `GFMY_ARGS=--reauth`); w przeciwnym razie użyje tego pliku ponownie i nie odczyta ponownie sejfu kluczy. Do tego czasu położenie lokalizatora pozostanie niedostępne, chyba że Google zacznie udostępniać wersję {required_version}. Ten komunikat zniknie, gdy tylko lokalizator będzie można ponownie odszyfrować. Pozostałe lokalizatory nie są objęte problemem."
     },
     "beacon_clock_not_found": {
-      "title": "No beacon clock found for {device}",
+      "title": "Nie znaleziono zegara beacona dla {device}",
       "fix_flow": {
         "step": {
           "confirm": {
-            "title": "Search the beacon clock of {device} again",
-            "description": "The automatic search compared the Bluetooth advertisements that matched no device with the keys of **{device}** and found no clock that fits within its time budget. The tracker is therefore still not attributed over Bluetooth.\n\nThis happens when the advertisements that were heard came from other trackers and {device} itself was out of range. Hold the tracker next to a Bluetooth scanner of Home Assistant and select **Submit** to search once more. The search starts when advertisements are heard, may load one CPU core for up to two hours and sends nothing.\n\nThis repair closes when the clock is found."
+            "title": "Wyszukaj ponownie zegar beacona {device}",
+            "description": "Pełne wyszukiwanie porównało z kluczami **{device}** ogłoszenia Bluetooth usłyszane blisko skanera (-70 dBm lub silniej), które nie pasowały do żadnego urządzenia, i nie znalazło pasującego zegara. Jeśli lokalizator leżał obok skanera podczas wyszukiwania, jego klucz lub zegar nie pasuje do tego, co Google zgłasza dla niego; ponowne sparowanie może pomóc.\n\nJeśli nie był blisko skanera, umieść go tam i wybierz **Wyślij**, aby uruchomić pełne wyszukiwanie jeszcze raz. Może obciążać jeden rdzeń procesora do dwóch godzin i niczego nie wysyła.\n\nTa naprawa zamknie się, gdy zegar zostanie znaleziony."
           }
         },
         "abort": {
-          "search_requested": "One more search was requested. It starts as soon as advertisements that match no device are heard and waits for them for at most 48 hours. This repair stays open until the clock is found.",
+          "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+        }
+      }
+    },
+    "beacon_clock_near_scanner": {
+      "title": "Umieść {device} obok skanera Bluetooth",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Wyszukaj zegar beacona {device}",
+            "description": "**{device}** został sparowany ponownie (Google zgłasza nową datę parowania) i od tego czasu nie jest przypisywany przez Bluetooth. Krótkie automatyczne wyszukiwanie, wychodzące od zegarów innych lokalizatorów, nie znalazło pasującego zegara. Samo to nie oznacza, że coś jest nie tak: najczęściej lokalizator po prostu był poza zasięgiem wszystkich skanerów Bluetooth Home Assistant.\n\nUmieść lokalizator tuż obok skanera Bluetooth i wybierz **Wyślij**. Pełne wyszukiwanie rozpocznie się, gdy tylko w pobliżu (-70 dBm lub silniej) zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia. Porównuje tylko takie ogłoszenia, może obciążać jeden rdzeń procesora do dwóch godzin i niczego nie wysyła.\n\nTa naprawa zamknie się, gdy zegar zostanie znaleziony, także gdy lokalizator zostanie przypisany bez wyszukiwania."
+          }
+        },
+        "abort": {
+          "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
           "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
         }
       }

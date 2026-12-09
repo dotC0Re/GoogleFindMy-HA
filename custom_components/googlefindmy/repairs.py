@@ -160,12 +160,14 @@ class FcmReauthRepairFlow(RepairsFlow):  # type: ignore[misc]
 
 
 class BeaconClockSearchRepairFlow(RepairsFlow):  # type: ignore[misc]
-    """Request one more beacon clock search from ``beacon_clock_not_found``.
+    """Request the full beacon clock search from ``beacon_clock_not_found``.
 
     The issue is raised when an automatic search found no clock for a
-    device (``clock_auto_search.py``). Confirming requests exactly one more
-    search; it starts when advertisements that matched no device were heard
-    and no other search runs.
+    device (``clock_auto_search.py``): after the short search as a request to
+    place the tracker next to a scanner, after the full one as a finding.
+    Confirming requests exactly one full search; it starts when an
+    advertisement that matched no device is heard close by and no other
+    search runs.
     """
 
     def __init__(self, device_id: str | None) -> None:

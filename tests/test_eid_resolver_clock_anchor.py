@@ -1637,6 +1637,12 @@ async def test_the_automatic_search_reads_identities_targets_and_the_lock(
     assert resolver.clock_search_target_count() == 0
     _hear(resolver, _tracker_eid(NOW, lag=-500 * DAY))
     assert resolver.clock_search_target_count() == 1
+    # Without a signal strength it is no near target.
+    assert resolver.clock_search_target_count(min_rssi=-70) == 0
+    _hear(resolver, _tracker_eid(NOW, lag=-600 * DAY), rssi=-83)
+    _hear(resolver, _tracker_eid(NOW, lag=-700 * DAY), rssi=-70)
+    assert resolver.clock_search_target_count() == 3
+    assert resolver.clock_search_target_count(min_rssi=-70) == 1
     # Too old to be a target: gone from the count as well.
     at(NOW + 46 * 60)
     assert resolver.clock_search_target_count() == 0

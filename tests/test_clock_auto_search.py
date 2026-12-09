@@ -1,5 +1,5 @@
 # tests/test_clock_auto_search.py
-"""One beacon clock search per event, without a call (``clock_auto_search.py``)."""
+"""Short search after a new pairing, full search on request (``clock_auto_search.py``)."""
 
 from __future__ import annotations
 
@@ -15,17 +15,18 @@ from custom_components.googlefindmy import clock_auto_search, repairs
 from custom_components.googlefindmy.clock_auto_search import (
     AUTO_SEARCH_AHEAD_DAYS,
     AUTO_SEARCH_GRACE_S,
+    AUTO_SEARCH_NEAR_MIN_RSSI,
     AUTO_SEARCH_PAIR_DATE_MAX_AGE_S,
     AUTO_SEARCH_PRESENCE_MAX_AGE_S,
-    AUTO_SEARCH_SILENT_AFTER_S,
+    AUTO_SEARCH_SHORT_BUDGET_S,
     AUTO_SEARCH_TIME_BUDGET_S,
     AUTO_SEARCH_WAIT_LIMIT_S,
     STATE_NOT_FOUND,
     STATE_PENDING,
     TRIGGER_PAIR_DATE,
-    TRIGGER_SILENT,
     BeaconClockAutoSearch,
     DeviceRecord,
+    legacy_silent_devices,
     pair_date_raises_event,
     records_from_stored,
 )
@@ -94,6 +95,10 @@ class _Resolver:
     def __init__(self) -> None:
         self.identities: list[DeviceIdentity] = [_identity()]
         self.targets = 1
+        # Targets heard at AUTO_SEARCH_NEAR_MIN_RSSI or stronger; ``None``:
+        # as many as ``targets``.
+        self.near_targets: int | None = None
+        self.target_filters: list[int | None] = []
         self.running = False
         self.sightings: dict[str, Any] = {}
         self.report: dict[str, Any] = {"result": RESULT_NO_MATCH}
@@ -106,8 +111,11 @@ class _Resolver:
             grouped.setdefault(identity.registry_id, []).append(identity)
         return grouped
 
-    def clock_search_target_count(self) -> int:
-        return self.targets
+    def clock_search_target_count(self, min_rssi: int | None = None) -> int:
+        self.target_filters.append(min_rssi)
+        if min_rssi is None or self.near_targets is None:
+            return self.targets
+        return self.near_targets
 
     @property
     def clock_search_running(self) -> bool:
@@ -234,17 +242,6 @@ class _Harness:
         """Let the cloud place a device outside the home zone, freshly."""
         self.rows[registry_id] = _home_row(now - 60, latitude=HOME[0] + 0.01)
 
-    async def silent(self) -> int:
-        """A device matched before, then silent for long enough; return now."""
-        # Presence is the subject here: only a row the test sets counts.
-        self.everybody_home = False
-        self.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
-        self.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW - 60)
-        await self.search.async_start()
-        await self.tick(NOW)
-        assert self.search.event_for(DEVICE) is None
-        return NOW + AUTO_SEARCH_SILENT_AFTER_S
-
     async def tick(self, now: int) -> None:
         self.clock = now
         await self.search.async_tick(now=now)
@@ -329,9 +326,8 @@ async def test_a_new_pairing_date_raises_one_event_and_is_remembered(
                     "state": STATE_PENDING,
                     "pair_date": PAIR_DATE,
                     "retry": False,
+                    "full": False,
                 },
-                "last_match": None,
-                "silent_for": None,
             }
         }
     }
@@ -544,7 +540,7 @@ async def test_targets_that_arrive_later_start_the_search(harness: _Harness) -> 
 
 
 @pytest.mark.asyncio
-async def test_the_search_covers_the_whole_counter_with_a_wide_budget(
+async def test_the_first_search_is_short_and_compares_every_target(
     harness: _Harness,
 ) -> None:
     harness.resolver.identities = [
@@ -559,12 +555,51 @@ async def test_the_search_covers_the_whole_counter_with_a_wide_budget(
     identities, options = harness.resolver.calls[0]
     # Every candidate identity of the device, and of that device only.
     assert [identity.registry_id for identity in identities] == [DEVICE, DEVICE]
+    # Outwards from the expectation and the anchors, for half a minute.
+    assert options == {
+        "ahead_days": AUTO_SEARCH_AHEAD_DAYS,
+        "time_budget_seconds": AUTO_SEARCH_SHORT_BUDGET_S,
+        "min_rssi": None,
+    }
+    assert AUTO_SEARCH_AHEAD_DAYS == SEARCH_AHEAD_MAX_DAYS
+    assert AUTO_SEARCH_SHORT_BUDGET_S == 30.0
+
+
+@pytest.mark.asyncio
+async def test_the_requested_search_is_full_and_compares_only_near_targets(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    await harness.search.async_request_retry(DEVICE, now=failed_at + 600)
+    await harness.finish()
+
+    _identities, options = harness.resolver.calls[1]
     assert options == {
         "ahead_days": AUTO_SEARCH_AHEAD_DAYS,
         "time_budget_seconds": AUTO_SEARCH_TIME_BUDGET_S,
+        "min_rssi": AUTO_SEARCH_NEAR_MIN_RSSI,
     }
-    assert AUTO_SEARCH_AHEAD_DAYS == SEARCH_AHEAD_MAX_DAYS
     assert AUTO_SEARCH_TIME_BUDGET_S == 7200
+    assert AUTO_SEARCH_NEAR_MIN_RSSI == -70
+    assert harness.resolver.target_filters[-1] == AUTO_SEARCH_NEAR_MIN_RSSI
+
+
+@pytest.mark.asyncio
+async def test_the_requested_search_waits_for_a_near_target(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    # Trackers of other accounts are heard, but none next to a scanner.
+    harness.resolver.targets = 5
+    harness.resolver.near_targets = 0
+    await harness.search.async_request_retry(DEVICE, now=failed_at + 600)
+    await harness.tick(failed_at + 3600)
+    assert len(harness.resolver.calls) == 1
+
+    harness.resolver.near_targets = 1
+    await harness.tick(failed_at + 3660)
+    await harness.finish()
+    assert len(harness.resolver.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -860,7 +895,8 @@ async def test_a_search_that_finds_nothing_raises_one_fixable_issue(
     assert issue["is_fixable"] is True
     assert issue["is_persistent"] is True
     assert issue["severity"] is clock_auto_search.ir.IssueSeverity.WARNING
-    assert issue["translation_key"] == "beacon_clock_not_found"
+    # After the short search a request, not a finding.
+    assert issue["translation_key"] == "beacon_clock_near_scanner"
     # The Repairs UI names the device as the user does; the data carries the id.
     assert issue["translation_placeholders"] == {"device": "Keys"}
     assert issue["data"] == {"device_id": DEVICE}
@@ -895,10 +931,12 @@ async def test_the_fix_flow_requests_exactly_one_more_search(
     assert len(harness.resolver.calls) == 2
     assert set(harness.issues) == {ISSUE_ID}
 
-    # Again nothing: not found once more, and nothing repeats it.
+    # Again nothing: not found once more, now a finding, and nothing
+    # repeats it.
     event = harness.search.event_for(DEVICE)
     assert event is not None
-    assert (event.state, event.retry) == (STATE_NOT_FOUND, False)
+    assert (event.state, event.retry, event.full) == (STATE_NOT_FOUND, False, True)
+    assert harness.issues[ISSUE_ID]["translation_key"] == "beacon_clock_not_found"
     for later in (60, 3600, AUTO_SEARCH_WAIT_LIMIT_S * 2):
         await harness.tick(failed_at + later)
     assert len(harness.resolver.calls) == 2
@@ -1043,13 +1081,16 @@ async def test_the_issue_texts_exist_in_english_and_german() -> None:
 
     base = Path(clock_auto_search.__file__).parent
     for name in ("strings.json", "translations/en.json", "translations/de.json"):
-        issue = json.loads((base / name).read_text(encoding="utf-8"))["issues"][
-            "beacon_clock_not_found"
-        ]
-        assert "{device}" in issue["title"]
-        flow = issue["fix_flow"]
-        assert "{device}" in flow["step"]["confirm"]["description"]
-        assert set(flow["abort"]) == {"search_requested", "integration_not_loaded"}
+        issues = json.loads((base / name).read_text(encoding="utf-8"))["issues"]
+        for key in ("beacon_clock_not_found", "beacon_clock_near_scanner"):
+            issue = issues[key]
+            assert "{device}" in issue["title"]
+            flow = issue["fix_flow"]
+            assert "{device}" in flow["step"]["confirm"]["description"]
+            assert set(flow["abort"]) == {
+                "search_requested",
+                "integration_not_loaded",
+            }
     english = json.loads((base / "strings.json").read_text(encoding="utf-8"))
     german = json.loads((base / "translations/de.json").read_text(encoding="utf-8"))
     assert (
@@ -1058,244 +1099,67 @@ async def test_the_issue_texts_exist_in_english_and_german() -> None:
     )
 
 
-# --- Silent although present ---------------------------------------------------
+# --- Events of earlier versions --------------------------------------------------
+
+
+def test_a_stored_silent_event_is_not_read_back() -> None:
+    stored = {
+        "devices": {
+            DEVICE: {
+                "pair_date": PAIR_DATE,
+                "event": {
+                    "trigger": "silent",
+                    "created": NOW,
+                    "state": STATE_NOT_FOUND,
+                },
+                "last_match": NOW - DAY,
+                "silent_for": NOW - DAY,
+            },
+            OTHER: {"pair_date": PAIR_DATE, "event": None},
+        }
+    }
+    records = records_from_stored(stored)
+    assert records[DEVICE].pair_date == PAIR_DATE
+    assert records[DEVICE].event is None
+    assert legacy_silent_devices(stored) == [DEVICE]
+    assert legacy_silent_devices(None) == []
+    assert legacy_silent_devices({"devices": {OTHER: "x"}}) == []
 
 
 @pytest.mark.asyncio
-async def test_silent_at_home_with_foreign_advertisements_raises_one_search(
+async def test_the_issue_of_a_stored_silent_event_is_deleted_at_start(
     harness: _Harness,
 ) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    await harness.tick(now)
+    _Store.payload = {
+        "devices": {
+            DEVICE: {
+                "pair_date": NOW - 400 * DAY,
+                "event": {"trigger": "silent", "created": NOW, "state": "not_found"},
+            }
+        }
+    }
+    harness.issues[ISSUE_ID] = {"translation_key": "beacon_clock_not_found"}
+    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
 
-    event = harness.search.event_for(DEVICE)
-    assert event is not None
-    assert (event.trigger, event.created, event.pair_date) == (
-        TRIGGER_SILENT,
-        now,
-        None,
-    )
-    # No grace period: the regular lookup had hours.
-    await harness.finish()
-    assert len(harness.resolver.calls) == 1
-    stored = _Store.payload["devices"][DEVICE]
-    assert stored["last_match"] == NOW - 60
-    assert stored["silent_for"] == NOW - 60
-
-
-@pytest.mark.asyncio
-async def test_not_yet_silent_long_enough_raises_nothing(harness: _Harness) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    await harness.tick(now - 1)
+    await harness.search.async_start()
+    assert harness.issues == {}
+    assert _Store.payload["devices"][DEVICE]["event"] is None
+    await harness.tick(NOW)
     assert harness.search.event_for(DEVICE) is None
     assert harness.resolver.calls == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("row", _ABSENT_ROWS)
-async def test_an_absent_tracker_never_raises_an_event(
-    harness: _Harness, row: dict[str, Any] | None
+async def test_a_tracker_that_stops_being_matched_raises_nothing(
+    harness: _Harness,
 ) -> None:
-    now = await harness.silent()
-    if row is not None:
-        overrides = dict(row)
-        age = overrides.pop("age", 600)
-        harness.at_home(now - age, **overrides)
-
-    # Silent for hours and for days, with foreign advertisements in range.
-    for later in (0, 3600, 5 * DAY):
-        await harness.tick(now + later)
+    # Matched before, silent for days, at home, foreign trackers in range.
+    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW - 60)
+    harness.resolver.targets = 10
+    await harness.search.async_start()
+    for later in (0, 3 * 3600, DAY, 3 * DAY):
+        await harness.tick(NOW + later)
     assert harness.search.event_for(DEVICE) is None
     assert harness.resolver.calls == []
     assert harness.issues == {}
-
-
-@pytest.mark.asyncio
-async def test_without_a_home_zone_nobody_is_at_home(harness: _Harness) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    harness.zones.clear()
-    await harness.tick(now)
-    assert harness.search.event_for(DEVICE) is None
-
-    harness.zones["zone.home"] = SimpleNamespace(attributes={"latitude": HOME[0]})
-    await harness.tick(now + 60)
-    assert harness.search.event_for(DEVICE) is None
-
-
-@pytest.mark.asyncio
-async def test_silence_without_unmatched_advertisements_raises_nothing(
-    harness: _Harness,
-) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    harness.resolver.targets = 0
-    await harness.tick(now)
-    assert harness.search.event_for(DEVICE) is None
-
-    # Heard later, still present: now it is an event.
-    harness.resolver.targets = 2
-    harness.at_home(now + 3000)
-    await harness.tick(now + 3600)
-    event = harness.search.event_for(DEVICE)
-    assert event is not None and event.trigger == TRIGGER_SILENT
-    await harness.finish()
-
-
-@pytest.mark.asyncio
-async def test_a_device_that_was_never_matched_is_not_silent(
-    harness: _Harness,
-) -> None:
-    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
-    await harness.search.async_start()
-    await harness.tick(NOW)
-    harness.at_home(NOW + 5 * DAY - 600)
-    await harness.tick(NOW + 5 * DAY)
-    assert harness.search.event_for(DEVICE) is None
-    assert harness.resolver.calls == []
-
-
-@pytest.mark.asyncio
-async def test_silence_counts_from_the_start_of_the_watch(
-    harness: _Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Matched yesterday, remembered in the store; then a restart.
-    _Store.payload = {
-        "devices": {DEVICE: {"pair_date": NOW - 400 * DAY, "last_match": NOW - DAY}}
-    }
-    stored = _Store.payload
-    restarted = _Harness(monkeypatch)
-    _Store.payload = stored
-    restarted.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
-    await restarted.search.async_start()
-    restarted.at_home(NOW - 600)
-    await restarted.tick(NOW)
-    # The resolver lost its matches with the restart: no verdict yet.
-    assert restarted.search.event_for(DEVICE) is None
-
-    later = NOW + AUTO_SEARCH_SILENT_AFTER_S
-    restarted.at_home(later - 600)
-    await restarted.tick(later)
-    event = restarted.search.event_for(DEVICE)
-    assert event is not None and event.trigger == TRIGGER_SILENT
-    await restarted.finish()
-
-
-@pytest.mark.asyncio
-async def test_one_event_per_silence(harness: _Harness) -> None:
-    now = await harness.silent()
-    harness.resolver.report = {"result": RESULT_NO_TARGETS}
-    harness.resolver.targets = 1
-    harness.at_home(now - 600)
-    await harness.tick(now)
-    await harness.finish()
-    # The event could not be searched and expires.
-    harness.resolver.targets = 0
-    expired = now + AUTO_SEARCH_WAIT_LIMIT_S + 1
-    await harness.tick(expired)
-    assert harness.search.event_for(DEVICE) is None
-
-    # Still silent, still at home, heard again: the silence had its event.
-    harness.resolver.targets = 1
-    harness.at_home(expired + 3000)
-    await harness.tick(expired + 3600)
-    assert harness.search.event_for(DEVICE) is None
-    calls = len(harness.resolver.calls)
-
-    # Matched again and silent once more: a new silence, a new event.
-    matched = expired + 7200
-    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=matched)
-    await harness.tick(matched + 60)
-    again = matched + AUTO_SEARCH_SILENT_AFTER_S
-    harness.at_home(again - 600)
-    await harness.tick(again)
-    event = harness.search.event_for(DEVICE)
-    assert event is not None and event.trigger == TRIGGER_SILENT
-    await harness.finish()
-    assert len(harness.resolver.calls) == calls + 1
-
-
-@pytest.mark.asyncio
-async def test_a_silent_event_is_searched_only_while_still_at_home(
-    harness: _Harness,
-) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    # The action is searching: the event waits.
-    harness.resolver.running = True
-    await harness.tick(now)
-    assert harness.search.event_for(DEVICE) is not None
-    assert harness.resolver.calls == []
-
-    # Meanwhile the tracker left: the report grows old, nothing is searched.
-    harness.resolver.running = False
-    await harness.tick(now + 2 * 3600)
-    assert harness.resolver.calls == []
-
-    # Back at home: searched.
-    harness.at_home(now + 3 * 3600 - 60)
-    await harness.tick(now + 3 * 3600)
-    await harness.finish()
-    assert len(harness.resolver.calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_match_settles_a_silent_event(harness: _Harness) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    harness.resolver.running = True
-    await harness.tick(now)
-    assert harness.search.event_for(DEVICE) is not None
-
-    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=now + 30)
-    await harness.tick(now + 60)
-    assert harness.search.event_for(DEVICE) is None
-    assert harness.resolver.calls == []
-
-
-@pytest.mark.asyncio
-async def test_a_silent_search_that_finds_nothing_raises_the_issue(
-    harness: _Harness,
-) -> None:
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    harness.resolver.report = {"result": RESULT_NO_MATCH}
-    await harness.tick(now)
-    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
-    assert set(harness.issues) == {ISSUE_ID}
-
-    # The requested search does not ask where the tracker is: the user did.
-    harness.rows.clear()
-    assert await harness.search.async_request_retry(DEVICE, now=now + 600) is True
-    await harness.finish()
-    assert len(harness.resolver.calls) == 2
-
-
-@pytest.mark.asyncio
-async def test_switched_off_raises_no_silent_event(harness: _Harness) -> None:
-    harness.options[OPT_AUTOMATIC_CLOCK_SEARCH] = False
-    now = await harness.silent()
-    harness.at_home(now - 600)
-    await harness.tick(now)
-    assert harness.search.event_for(DEVICE) is None
-    assert harness.resolver.calls == []
-
-
-@pytest.mark.asyncio
-async def test_the_last_match_is_written_in_steps(harness: _Harness) -> None:
-    await harness.silent()
-    saves = _Store.saves
-    # A tracker that is heard all the time causes no write per look.
-    for minute in range(1, 30):
-        harness.resolver.sightings[DEVICE] = SimpleNamespace(
-            observed_at=NOW + minute * 60
-        )
-        await harness.tick(NOW + minute * 60 + 5)
-    assert _Store.saves == saves
-
-    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=NOW + 3600)
-    await harness.tick(NOW + 3605)
-    assert _Store.saves == saves + 1
-    assert _Store.payload["devices"][DEVICE]["last_match"] == NOW + 3600
