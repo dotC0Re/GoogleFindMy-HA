@@ -179,6 +179,7 @@ _CHECK_DEVICE_KEYS_SCHEMA = vol.Schema(
 _RECOVER_BEACON_CLOCK_SCHEMA = vol.Schema(
     {
         vol.Required("device_id"): str,
+        # A fraction is accepted and cut to whole seconds.
         vol.Optional("listen_seconds", default=0): vol.All(
             vol.Coerce(float),
             vol.Range(min=0, max=CLOCK_RECOVERY_MAX_LISTEN_S),
@@ -1998,6 +1999,9 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         if not normalized:
             raise unavailable
 
+        # The call returns when the search ends, after up to
+        # ``listen_seconds`` plus ``time_budget_seconds``; a cancelled call
+        # stops the search thread as well.
         report: dict[str, Any] = await resolver.async_recover_beacon_clock(
             normalized,
             listen_seconds=call.data["listen_seconds"],

@@ -8,11 +8,21 @@ never matched, although its identity key is right. Two causes are known: the
 clock fell behind (a battery change: it continues from the last value it
 stored, or from zero if it stores none), or it runs ahead of the pairing date
 (a tracker that keeps counting across a new provisioning instead of starting
-at zero). A third case is measured and unexplained: one tracker, provisioned
-anew shortly before (2026-12-08, n=1), ran on a counter about 78 years ahead
-of its pairing date, a value neither cause yields. The search therefore
-assumes nothing about why a clock is where it is; it only chooses where to
-look first.
+at zero). A third case is measured and unexplained (``docs/FMDN.md``
+S3.3.1, "Further places to start"): trackers provisioned anew shortly before
+were found on counters decades ahead of their pairing date, values neither
+cause yields. The search therefore assumes nothing about why a clock is where
+it is; it only chooses where to look first.
+
+Units: a counter is the tracker's clock in seconds, a 32-bit value from 0 to
+``FHNA_COUNTER_MASK``. EIDs change once per rotation window, so the search
+only tries counters that are multiples of ``ROTATION_PERIOD`` (1024 s): the
+whole counter is 4 194 304 windows. The search treats the counter as a plain
+range and clips at both ends instead of wrapping (the lookup windows of a
+stored anchor do wrap, ``eid_resolver.py``); a clock started at 0 reaches the
+end after 136 years. An epoch (:class:`ClockAnchor`) is the wall-clock Unix
+second at which the counter was 0; it lies before 1970 for a counter larger
+than the Unix time, and that is valid.
 
 The Find Hub Network Accessory Specification (v1.3, section "Recovery from
 power loss") recommends that a Provider stores its clock at least once per day
@@ -89,25 +99,29 @@ SEARCH_AHEAD_MAX_DAYS: Final = -(-(FHNA_COUNTER_MASK + 1) // 86400)
 # The highest counter a caller may name as a hint: the end of the counter.
 SEARCH_COUNTER_MAX: Final = FHNA_COUNTER_MASK
 
-# Wall-clock limit of one search unless the caller asks for another. Measured
-# rates for 20-byte targets and one identity key: about 4 000 counters per
-# second on a desktop CPU, about 1 400 on a small virtual machine (that one
-# without the pauses below). The default covers a clock that is a few years
-# off; the whole counter (4 194 304 rotation windows) takes close to an hour
-# at the slower rate.
+# Wall-clock limit of one search unless the caller asks for another. Rates
+# for 20-byte targets and one identity key where measured (``docs/FMDN.md``
+# S3.3.1, "Cost"): about 4 000 counters per second on a desktop CPU, about
+# 1 400 on a small virtual machine (that one without the pauses below). The
+# default covers a clock that is a few years off; the whole counter
+# (4 194 304 rotation windows) takes close to an hour at the slower rate.
+# The rate falls with every further candidate identity key and component
+# series, since each adds derivations per counter.
 SEARCH_TIME_BUDGET_S: Final = 300.0
 SEARCH_TIME_BUDGET_MAX_S: Final = 4 * 60 * 60
 
-# The stop flag and the time budget are checked once per this many counters.
+# The stop flag and the time budget are checked once per this many counters:
+# at the rates above a fraction of a second, so a cancelled search ends
+# promptly and the budget is overrun by no more than that.
 _CHECK_EVERY: Final = 256
 
 # A search is CPU-bound Python in a worker thread, so it competes with the
 # event loop for the interpreter lock, and a waiting thread only gets the lock
 # after the switch interval (5 ms by default) each time it needs it. A short
-# sleep hands the lock over at once. Measured with a loop that wakes every
-# 2 ms: a median delay of 5.2 ms per wake-up without the sleep and 0.4 ms
-# with it, for 13 % of the search rate. A search may run for an hour, so the
-# event loop comes first.
+# sleep hands the lock over at once. Where measured (``docs/FMDN.md`` S3.3.1,
+# "Cost"), with a loop that wakes every 2 ms: a median delay of 5.2 ms per
+# wake-up without the sleep and 0.4 ms with it, for 13 % of the search rate.
+# A search may run for an hour, so the event loop comes first.
 _YIELD_AFTER_S: Final = 0.002
 _YIELD_S: Final = 0.0002
 
@@ -264,7 +278,8 @@ class ClockAnchor:
         device_id: Home Assistant device registry id of the tracker.
         epoch: Wall-clock time (Unix seconds) at which the tracker's counter
             was zero. ``now - epoch`` is the counter the tracker uses now, to
-            within about one rotation period.
+            within about one rotation period. Negative (before 1970) for a
+            counter larger than the Unix time; that is a valid value.
         pair_date: The pairing date the device reported when the anchor was
             learned, ``None`` if it reported none. A different pairing date
             means the tracker was provisioned again, which restarts its clock.
@@ -272,8 +287,10 @@ class ClockAnchor:
             match was found under. Another key yields other EIDs, so the
             anchor says nothing about it.
         variant: ``EidVariant`` value of the matching derivation; diagnostic.
+            Stored for a reader of the file; nothing reads it back.
         counter: The rotation-aligned counter that matched; diagnostic.
-        learned_at: Wall-clock time of the sighting the match is based on.
+        learned_at: Wall-clock time of the sighting the match is based on;
+            it orders the anchors a later search starts at, newest first.
     """
 
     device_id: str
@@ -303,7 +320,8 @@ class ClockAnchor:
         Storage is read back after restarts and version changes, so every
         field is checked; a record that fails a check is dropped instead of
         being repaired, because a wrong anchor only costs lookup windows that
-        never match, while a guessed one could hide that.
+        never match, while a guessed one could hide that. ``epoch`` gets no
+        range check: a negative one is valid (see the attribute).
         """
         if not isinstance(payload, Mapping):
             return None
@@ -414,11 +432,13 @@ class SearchCentre:
     """A counter the search starts at, besides the expected one.
 
     Attributes:
-        counter: The counter; aligned and clamped to the 32-bit range by
-            the search.
+        counter: The counter, in seconds of the tracker's clock; aligned and
+            clamped to the 32-bit range by the search.
         source: :data:`CENTRE_HINT` or :data:`CENTRE_ANCHOR`.
         reach: How far on either side of ``counter`` the search goes, in
-            seconds of the tracker's clock.
+            seconds of the tracker's clock. The stretch is clipped to the
+            32-bit range only, not to the ``lower``/``upper`` bounds of
+            :func:`search_clock_counter`, which bound the expectation alone.
     """
 
     counter: int
@@ -663,11 +683,10 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     nearest to it, and the walks take turns (:func:`_round_robin`): a clock
     that is where a stored anchor or a caller's hint points is found within
     a few counters, wherever the expected one lies. Per counter and key the
-    pseudorandom
-    block is computed once and serialized for every form the resolver would
-    try: an identity key in every variant that can produce a target of the
-    lengths at hand, forward and reversed; a component series key as a
-    forward legacy EID, the only form measured for it.
+    pseudorandom block is computed once and serialized for every form the
+    resolver would try: an identity key in every variant that can produce a
+    target of the lengths at hand, forward and reversed; a component series
+    key as a forward legacy EID, the only form measured for it.
 
     Pure and synchronous: it reads no resolver state and is meant to run in
     an executor thread. ``stop`` ends it within :data:`_CHECK_EVERY` counters
@@ -700,6 +719,9 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     lengths = {len(target) for target in targets}
     want_20 = LEGACY_EID_LENGTH in lengths
     want_32 = MODERN_EID_LENGTH in lengths
+    # Forms compared per identity key and counter, for the report: the legacy
+    # EID and the three truncated P-256 forms are 20 bytes, the three P-256
+    # x coordinates 32. A component series key yields the legacy EID only.
     per_identity_key = (4 if want_20 else 0) + (3 if want_32 else 0)
     variants = sum(
         per_identity_key if key.component is None else int(want_20) for key in keys
@@ -720,6 +742,8 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
         )
 
     start = min(max(_aligned(centre), lowest), highest)
+    # The extra centres come first so that each round of the walk tries them
+    # before the expectation; their stretches ignore ``lower`` and ``upper``.
     cells = _plan_cells(
         [
             *(
@@ -737,6 +761,8 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
     # Lowest and highest counter tried per cell, for the report.
     reach: list[list[int | None]] = [[None, None] for _cell in cells]
     wanted = _wanted_lookup(targets)
+    # Component series keys are compared only with the targets as heard: the
+    # resolver builds no reversed form for them either.
     forward = frozenset(targets)
     checked = 0
     last_pause = started
@@ -815,6 +841,7 @@ def search_clock_counter(  # noqa: PLR0912, PLR0913, PLR0915 - one loop, keyword
                 if hit is not None:
                     return _outcome(counter, legacy, hit, key, cell)
             for long_variant, short_variant in _P256_PAIRS:
+                # Needed for either length: the short form is its prefix.
                 x_coordinate = _serialize_variant(block, long_variant)
                 if want_32:
                     hit = wanted.get(x_coordinate)

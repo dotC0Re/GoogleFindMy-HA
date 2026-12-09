@@ -106,7 +106,12 @@ def fingerprint(value: bytes) -> str:
 
 
 def utc_date(seconds: object) -> str | None:
-    """Return the UTC calendar date of a Unix time, ``None`` if there is none."""
+    """Return the UTC calendar date of a Unix time, ``None`` if there is none.
+
+    Zero and less count as none: zero is what an unset protobuf field reads
+    as, and the dates compared here (pairing, secrets creation, reports)
+    never lie before 1970.
+    """
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return None
     if seconds <= 0:
@@ -154,7 +159,10 @@ def _first(row: Mapping[str, Any], *names: str) -> object:
 
 
 def _plain_int(value: object) -> int | None:
-    """Return a positive whole number, also from its text form."""
+    """Return a positive whole number, also from its text form.
+
+    Zero is ``None``: it is what an unset protobuf field reads as.
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
@@ -206,6 +214,10 @@ def read_row(name: str, row: Mapping[str, Any] | None) -> SourceKeys:
     """Read what a coordinator record holds, under the names it may use."""
     if not isinstance(row, Mapping):
         return SourceKeys(name)
+    # The names the coordinator itself reads a key by (``coordinator/
+    # identity.py``): rows carry the snake_case form or the camelCase form of
+    # the payload. A key of another length than an identity key is left out,
+    # as the coordinator discards it too.
     plaintext = _as_keys(_first(row, "identity_key", "identityKey", "eik"))
     plaintext += _as_keys(
         _first(row, "identity_key_candidates", "identityKeyCandidates")
@@ -277,6 +289,8 @@ def _derived_keys_report(registration: Any, keys: Sequence[bytes]) -> dict[str, 
         stored = _as_bytes(getattr(registration, field_name, None))
         matches: bool | None = None
         if stored is not None and keys:
+            # Several keys only when the encrypted key decrypted in more than
+            # one way; a match with any of them counts. All have one length.
             derived = [calculate_truncated_sha256(key, suffix) for key in keys]
             if len(stored) == len(derived[0]):
                 matches = any(hmac.compare_digest(stored, item) for item in derived)
@@ -587,6 +601,7 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
         if (key := _as_bytes(getattr(identity, "identity_key", None))) is not None
         and len(key) == IDENTITY_KEY_LENGTH
     )
+    # The identities of one device share its dates; the first stands for all.
     first = resolver_identities[0] if resolver_identities else None
     report = build_report(
         sources,
@@ -599,6 +614,7 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
     )
     if fetch_device_list is not None:
         report["fresh_error"] = fresh_error
+        # ``sources[-1]`` is the fresh source, appended last above.
         report["registration"] = (
             registration_report(registration, sources[-1].decrypted)
             if registration is not None

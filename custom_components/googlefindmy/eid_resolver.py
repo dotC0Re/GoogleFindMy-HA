@@ -854,6 +854,7 @@ class WorkItem:
     # ``ClockAnchor.epoch`` of a learned beacon clock that is valid for this
     # identity, else ``None``. Copied here on the event loop so that the
     # window computation, which runs in an executor, reads no resolver state.
+    # Unix seconds; may be negative (a clock started "before 1970").
     clock_anchor_epoch: int | None = None
 
 
@@ -5481,9 +5482,10 @@ class GoogleFindMyEIDResolver:
         clocks of the trackers whose anchor is stored, carried forward to
         now (:meth:`_anchor_search_centres`), each with ``ahead_days`` to
         either side. One clock that was found far from every expectation is
-        then the first place to look for the next tracker. A match is stored as a :class:`ClockAnchor`, the lookup
-        table is rebuilt, and from the next advertisement on the tracker
-        resolves through the normal path, which also creates its lock.
+        then the first place to look for the next tracker. A match is stored
+        as a :class:`ClockAnchor`, the lookup table is rebuilt, and from the
+        next advertisement on the tracker resolves through the normal path,
+        which also creates its lock.
 
         The keys are those the resolver itself would use: every candidate
         identity key of the device, each in every EID variant, forward and
@@ -5586,6 +5588,8 @@ class GoogleFindMyEIDResolver:
         centres: list[SearchCentre] = []
         for anchor in newest_first[:CLOCK_RECOVERY_MAX_ANCHOR_CENTRES]:
             counter = int(now_wall) - anchor.epoch
+            # Left out rather than wrapped: the walk does not cross the end
+            # of the 32-bit counter (``eid_clock_recovery.py``, "Units").
             if 0 <= counter <= FHNA_COUNTER_MASK:
                 centres.append(SearchCentre(counter, CENTRE_ANCHOR, reach))
         return centres
@@ -5614,6 +5618,8 @@ class GoogleFindMyEIDResolver:
         if provisioned_at is None:
             return {"result": CLOCK_RECOVERY_NO_PAIR_DATE}
 
+        # The wait holds the search lock, so a second call meanwhile gets
+        # ``busy``; the targets and ``now`` are read after it.
         if listen_seconds > 0:
             await asyncio.sleep(listen_seconds)
 
@@ -5757,6 +5763,9 @@ class GoogleFindMyEIDResolver:
         caller is cancelled, and when the resolver is stopped (``stop()``
         sets the flag kept in ``_clock_search_stop``).
         """
+        # On cancellation the lock is released at once, while the thread runs
+        # on until it next reads the flag (``_CHECK_EVERY`` counters later),
+        # so a new search may overlap its last moments; each has its own flag.
         stop = threading.Event()
         self._clock_search_stop = stop
         try:

@@ -1265,3 +1265,27 @@ async def test_the_removal_of_the_last_entry_deletes_issues_and_stores(
         clock_auto_search.AUTO_SEARCH_STORAGE_KEY,
         f"{DOMAIN}_eid_clock_anchors",
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_result_does_not_close_an_event_raised_during_the_search(
+    harness: _Harness,
+) -> None:
+    harness.resolver.report = {"result": RESULT_MATCH}
+    harness.resolver.gate = asyncio.Event()
+    await harness.raised()
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S)
+    await asyncio.sleep(0)
+    assert harness.search.search_task is not None
+
+    # Provisioned again while the search runs: a new event replaces the old.
+    later = NOW + AUTO_SEARCH_GRACE_S + 60
+    harness.resolver.identities = [_identity(pair_date=later - 30)]
+    await harness.tick(later)
+    replaced = harness.search.event_for(DEVICE)
+    assert replaced is not None and replaced.pair_date == later - 30
+
+    harness.resolver.gate.set()
+    assert await harness.finish() == [clock_auto_search.OUTCOME_DEFERRED]
+    assert harness.search.event_for(DEVICE) is replaced
+    assert replaced.state == STATE_PENDING

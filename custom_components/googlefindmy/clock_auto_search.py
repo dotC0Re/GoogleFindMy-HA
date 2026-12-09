@@ -30,10 +30,10 @@ Then the short search runs: ``AUTO_SEARCH_SHORT_BUDGET_S`` seconds of wall
 time, outwards from the expectation and from the stored clock anchors of all
 devices, so that it reaches a clock near either of them; trackers provisioned
 anew can lie close to the anchor of another one (``docs/FMDN.md`` S3.3.1).
-If it finds nothing, that says nothing yet: the
-tracker may simply be out of range. The module therefore raises no error but
-a request, the repair issue ``beacon_clock_not_found_<device id>`` with the
-text "place the tracker next to a scanner and confirm".
+If it finds nothing, that says nothing yet: the tracker may simply be out of
+range. The module therefore raises no error but a request, the repair issue
+``beacon_clock_not_found_<device id>`` with the text "place the tracker next
+to a scanner and confirm".
 
 Confirming (``async_request_retry``) requests the full search: the whole
 counter, ``AUTO_SEARCH_TIME_BUDGET_S`` per candidate identity key
@@ -43,11 +43,14 @@ rooms drop out. It starts only once such an advertisement is heard and waits
 for one for ``AUTO_SEARCH_WAIT_LIMIT_S``; one that cannot start in time falls
 back to the request, with the issue still open. A full search that covered
 the whole counter and found nothing is a finding: the issue then says that
-neither key nor clock fit, and
-its fix flow offers exactly one more full search. One that ran out of time
-is none: the request stands. Nothing repeats a search on its own. The
-issues and both stores go with the last config entry
-(``async_remove_clock_search_data``).
+neither key nor clock fit, and its fix flow offers exactly one more full
+search. One that ran out of time is none: the request stands. Nothing
+repeats a search on its own. The issues and both stores go with the last
+config entry (``async_remove_clock_search_data``).
+
+All times here (``created``, ``pair_date``, ``observed_at``, ``last_seen``)
+are wall-clock Unix seconds; budgets and waits are seconds of wall time, not
+CPU time.
 
 No event waits for ever. A ``pair_date`` event waits for as long as its
 pairing date would still raise it (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S`` after
@@ -134,8 +137,9 @@ AUTO_SEARCH_WAIT_LIMIT_S: Final = 48 * 3600
 AUTO_SEARCH_SHORT_BUDGET_S: Final = 30.0
 
 # The full search on request, in seconds of wall time per candidate identity
-# key: the whole counter is 4 194 304 windows, which took between 35 and 80
-# minutes per key where it was measured (``docs/FMDN.md`` S3.3.1).
+# key: the whole counter is 4 194 304 windows, close to an hour per key at the
+# slower rate measured in ``docs/FMDN.md`` S3.3.1 ("Cost"). The budget leaves
+# room above that for a slower or busier machine.
 AUTO_SEARCH_TIME_BUDGET_S: Final = 2 * 3600.0
 AUTO_SEARCH_AHEAD_DAYS: Final = SEARCH_AHEAD_MAX_DAYS
 
@@ -225,7 +229,9 @@ class SearchEvent:
         created: Wall-clock second the event was raised.
         state: ``STATE_PENDING`` until a search ended; ``STATE_NOT_FOUND``
             after one that found nothing. A found clock removes the event.
-        pair_date: Pairing date the device reported when the event was raised.
+        pair_date: Pairing date (Unix seconds) the device reported when the
+            event was raised. A regular match at or after it settles the
+            event, and the event expires relative to it.
         retry: The pending search is the full search the user requested
             through the repair issue. ``created`` is then the second of the
             request.
@@ -459,7 +465,12 @@ class BeaconClockAutoSearch:
             )
 
     def stop(self) -> None:
-        """Stop looking at the events and cancel a running search for good."""
+        """Stop looking at the events and cancel a running search for good.
+
+        A stopped instance is not started again; the next setup creates a new
+        one (``_async_ensure_shared_eid_resolver``). The event of a cancelled
+        search stays pending in the store, so that instance runs it again.
+        """
         self._stopped = True
         if self._unsub is not None:
             self._unsub()
@@ -502,6 +513,10 @@ class BeaconClockAutoSearch:
             return
         now_s = int(time.time() if now is None else now)
         identities = self._resolver.clock_search_identities()
+        # The order matters: an event raised by a new pairing date is settled
+        # in the same look if the regular lookup matched the tracker already,
+        # and the records are saved before a search starts, so that a restart
+        # during a long search finds the event it was running for.
         changed = self._prune_records(identities)
         changed |= self._note_identities(identities, now_s)
         changed |= self._settle_events(identities, now_s)
@@ -527,6 +542,9 @@ class BeaconClockAutoSearch:
         """Remember each device's pairing date and raise the events it calls for."""
         changed = False
         for registry_id, device_identities in identities.items():
+            # One identity per candidate identity key; the coordinator gives
+            # them all the device's pairing date and config entry, so the
+            # first stands for the device.
             identity = device_identities[0]
             pair_date = _positive_int(getattr(identity, "pair_date", None))
             if pair_date is None:
@@ -632,6 +650,10 @@ class BeaconClockAutoSearch:
             and identities.get(registry_id)
             and self._event_ready(record.event, identities[registry_id][0], now_s)
         )
+        # Target counts per signal floor (``None`` for the short search),
+        # read once per look. An event without targets at its floor is passed
+        # over, so that a full search waiting for a near advertisement does
+        # not hold up a short one behind it.
         counts: dict[int | None, int] = {}
         for _created, registry_id in ready:
             event = self._records[registry_id].event
@@ -660,9 +682,15 @@ class BeaconClockAutoSearch:
                     else AUTO_SEARCH_SHORT_BUDGET_S
                 ),
             )
+            # Not awaited: the tick returns at once and the task records its
+            # own outcome. The next event waits for a later tick, because
+            # ``search_task`` is set until this one is done.
             self._search_task = self.hass.async_create_background_task(
                 self._async_search(
-                    registry_id, list(identities[registry_id]), full=full
+                    registry_id,
+                    list(identities[registry_id]),
+                    full=full,
+                    searched=event,
                 ),
                 name="googlefindmy_clock_auto_search",
             )
@@ -749,6 +777,7 @@ class BeaconClockAutoSearch:
         identities: Sequence[DeviceIdentity],
         *,
         full: bool = False,
+        searched: SearchEvent | None = None,
     ) -> str:
         """Run one search for a device's event and record how it ended."""
         try:
@@ -763,6 +792,8 @@ class BeaconClockAutoSearch:
                 min_rssi=AUTO_SEARCH_NEAR_MIN_RSSI if full else None,
             )
         except asyncio.CancelledError:
+            # ``stop`` or shutdown: the event stays pending as stored, and the
+            # resolver ends its search thread through the stop flag.
             raise
         except Exception as err:  # noqa: BLE001 - the event stays open
             _LOGGER.debug(
@@ -771,15 +802,31 @@ class BeaconClockAutoSearch:
                 type(err).__name__,
             )
             return OUTCOME_DEFERRED
-        return await self._async_record_result(registry_id, report, full=full)
+        return await self._async_record_result(
+            registry_id, report, full=full, searched=searched
+        )
 
     async def _async_record_result(
-        self, registry_id: str, report: Mapping[str, Any], *, full: bool = False
+        self,
+        registry_id: str,
+        report: Mapping[str, Any],
+        *,
+        full: bool = False,
+        searched: SearchEvent | None = None,
     ) -> str:
-        """Close or keep the event according to the search report."""
+        """Close or keep the event according to the search report.
+
+        ``searched`` is the event the search was started for. The report
+        belongs to it alone: a new pairing date raised during the search
+        replaces the event, and the new one waits for a search of its own.
+        """
+        # Looked up again: ticks ran during the search and may have settled
+        # the event, replaced it or forgotten the device meanwhile.
         record = self._records.get(registry_id)
         event = record.event if record is not None else None
         if record is None or event is None:
+            return OUTCOME_DEFERRED
+        if searched is not None and event is not searched:
             return OUTCOME_DEFERRED
         result = report.get("result")
         if result == RESULT_MATCH:
@@ -819,7 +866,8 @@ class BeaconClockAutoSearch:
             )
             return OUTCOME_NOT_FOUND
         # Nothing to search for, another search running, cancelled, or no
-        # key or pairing date at the moment: the event waits on.
+        # key or pairing date at the moment: the event waits on, and a later
+        # tick starts it again once it is ready.
         _LOGGER.debug(
             "Automatic clock search for device %s deferred: %s", registry_id, result
         )
@@ -855,6 +903,7 @@ class BeaconClockAutoSearch:
         if event.state == STATE_NOT_FOUND:
             event.state = STATE_PENDING
             event.retry = True
+            # ``AUTO_SEARCH_WAIT_LIMIT_S`` counts from the request.
             event.created = int(time.time() if now is None else now)
             await self._async_save()
             _LOGGER.debug(
@@ -968,7 +1017,8 @@ async def async_remove_clock_search_data(hass: HomeAssistant) -> None:
     read them again. Called by ``async_remove_entry`` only when no other
     entry of the domain remains.
     """
-    # Imported here: the resolver module imports this one's siblings.
+    # Imported on use: nothing else here needs the resolver module, which is
+    # large; the store names are its own.
     from .eid_resolver import ANCHOR_STORAGE_KEY, ANCHOR_STORAGE_VERSION  # noqa: PLC0415
 
     prefix = f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_"

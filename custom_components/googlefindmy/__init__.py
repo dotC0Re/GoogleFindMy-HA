@@ -10650,6 +10650,8 @@ async def _async_release_shared_singletons_if_last(
         if isinstance(resolver, GoogleFindMyEIDResolver):
             hass.async_create_task(resolver.async_refresh())
         return False
+    # The automatic search first: it holds the timer that would start a new
+    # search on the resolver stopped next.
     auto_search = bucket.pop(DATA_CLOCK_AUTO_SEARCH, None)
     if isinstance(auto_search, BeaconClockAutoSearch):
         auto_search.stop()
@@ -11338,7 +11340,8 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyConfigEntry) -> None:
     )
 
     # The clock search issues and stores are kept per domain, not per entry:
-    # they go with the last entry.
+    # they go with the last entry. The entry being removed may still be
+    # listed here, so it is left out by id.
     if not any(
         other.entry_id != entry.entry_id
         for other in hass.config_entries.async_entries(DOMAIN)
