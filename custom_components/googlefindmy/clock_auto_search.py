@@ -8,12 +8,11 @@ part of that on its own and asks the user before the expensive part.
 
 The one event is ``pair_date``: Google reports a pairing date for a device
 that this installation has not seen for it and that is recent. A tracker that
-was provisioned anew does not have to restart its clock (three were measured
-about 78 years ahead of their pairing date, ``docs/FMDN.md`` S3.3.1). A
-tracker that merely stops being matched raises nothing: with a scanner on one
-floor that is most often a tracker on another floor, and the advertisements
-that matched no device are always there when trackers of other accounts are
-in the house.
+was provisioned anew does not have to restart its clock (``docs/FMDN.md``
+S3.3.1). A tracker that merely stops being matched raises nothing: a tracker
+that is at home but out of reach of every scanner looks the same, and
+advertisements that match no device are there whenever trackers of other
+accounts are in range, so neither tells a shifted clock apart.
 
 An event is not a search yet. It waits, in this order:
 
@@ -27,24 +26,28 @@ An event is not a search yet. It waits, in this order:
    nothing to compare.
 4. for a running search to end. One search runs at a time.
 
-Then the short search runs: ``AUTO_SEARCH_SHORT_BUDGET_S`` of CPU time,
-outwards from the expectation and from the stored clock anchors of all
-devices. Trackers of one make provisioned anew lie close to each other (the
-second and third were found after 19 and 27 167 counters), so the short
-search finds most of them. If it finds nothing, that says nothing yet: the
+Then the short search runs: ``AUTO_SEARCH_SHORT_BUDGET_S`` seconds of wall
+time, outwards from the expectation and from the stored clock anchors of all
+devices, so that it reaches a clock near either of them; trackers provisioned
+anew can lie close to the anchor of another one (``docs/FMDN.md`` S3.3.1).
+If it finds nothing, that says nothing yet: the
 tracker may simply be out of range. The module therefore raises no error but
 a request, the repair issue ``beacon_clock_not_found_<device id>`` with the
 text "place the tracker next to a scanner and confirm".
 
 Confirming (``async_request_retry``) requests the full search: the whole
-counter, ``AUTO_SEARCH_TIME_BUDGET_S``, compared only with advertisements
+counter, ``AUTO_SEARCH_TIME_BUDGET_S`` per candidate identity key
+(``full_search_budget``), compared only with advertisements
 heard at ``AUTO_SEARCH_NEAR_MIN_RSSI`` or stronger, so that trackers in other
 rooms drop out. It starts only once such an advertisement is heard and waits
 for one for ``AUTO_SEARCH_WAIT_LIMIT_S``; one that cannot start in time falls
-back to the request, with the issue still open. A full search that finds
-nothing is a finding: the issue then says that neither key nor clock fit, and
-its fix flow offers exactly one more full search. Nothing repeats a search on
-its own.
+back to the request, with the issue still open. A full search that covered
+the whole counter and found nothing is a finding: the issue then says that
+neither key nor clock fit, and
+its fix flow offers exactly one more full search. One that ran out of time
+is none: the request stands. Nothing repeats a search on its own. The
+issues and both stores go with the last config entry
+(``async_remove_clock_search_data``).
 
 No event waits for ever. A ``pair_date`` event waits for as long as its
 pairing date would still raise it (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S`` after
@@ -125,21 +128,34 @@ AUTO_SEARCH_GRACE_S: Final = 30 * 60
 # recent instead (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S``).
 AUTO_SEARCH_WAIT_LIMIT_S: Final = 48 * 3600
 
-# The short search after a new pairing date: CPU time, not counters, so that
-# it costs the same on every machine. The second and third tracker of one
-# installation took 19 counters and 23 seconds from the nearest anchor.
+# The short search after a new pairing date, in seconds of wall time: a time,
+# not a number of counters, so that it costs about the same on every machine.
+# It reaches a clock near the expectation or near a stored anchor.
 AUTO_SEARCH_SHORT_BUDGET_S: Final = 30.0
 
-# The full search on request. The whole counter fits: 4 194 304 windows took
-# between 35 and 80 minutes per identity key on one installation
-# (``docs/FMDN.md`` S3.3.1).
+# The full search on request, in seconds of wall time per candidate identity
+# key: the whole counter is 4 194 304 windows, which took between 35 and 80
+# minutes per key where it was measured (``docs/FMDN.md`` S3.3.1).
 AUTO_SEARCH_TIME_BUDGET_S: Final = 2 * 3600.0
 AUTO_SEARCH_AHEAD_DAYS: Final = SEARCH_AHEAD_MAX_DAYS
 
 # The full search compares only advertisements heard this strongly: the user
-# was asked to place the tracker next to a scanner. Measured next to an
-# ESPHome proxy: -25 to -66 dBm; trackers in other rooms: -82 to -101 dBm.
+# was asked to place the tracker next to a scanner, so an advertisement of the
+# tracker is strong, while trackers in other rooms are mostly weaker.
 AUTO_SEARCH_NEAR_MIN_RSSI: Final = -70
+
+
+def full_search_budget(identities: Sequence[DeviceIdentity]) -> float:
+    """Return the wall-time budget of a full search for a device's identities.
+
+    The resolver searches every candidate identity key in turn, so the
+    budget grows with their number; a device without one still gets one.
+    """
+    keys = {
+        bytes(getattr(identity, "identity_key", b"") or b"") for identity in identities
+    }
+    return AUTO_SEARCH_TIME_BUDGET_S * max(1, len(keys))
+
 
 # The own report that places a device at home may be this old.
 AUTO_SEARCH_PRESENCE_MAX_AGE_S: Final = 3600
@@ -402,6 +418,14 @@ class BeaconClockAutoSearch:
         self._search_task: asyncio.Task[str] | None = None
         # Two config entries that set up at once start the same instance.
         self._start_lock = asyncio.Lock()
+        # Set by ``stop``: a start that was still loading must not arm a
+        # timer on an instance that was released meanwhile.
+        self._stopped = False
+
+    @property
+    def resolver(self) -> ClockSearchResolver:
+        """Return the resolver this instance calls."""
+        return self._resolver
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -427,13 +451,16 @@ class BeaconClockAutoSearch:
                     self._clear_issue(registry_id)
                 if legacy:
                     await self._async_save()
+        if self._stopped:
+            return
         if self._unsub is None:
             self._unsub = async_track_time_interval(
                 self.hass, self._handle_tick, timedelta(seconds=AUTO_SEARCH_TICK_S)
             )
 
     def stop(self) -> None:
-        """Stop looking at the events and cancel a running search."""
+        """Stop looking at the events and cancel a running search for good."""
+        self._stopped = True
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
@@ -627,7 +654,11 @@ class BeaconClockAutoSearch:
                 "full, requested" if full else "short",
                 event.trigger,
                 targets,
-                int(AUTO_SEARCH_TIME_BUDGET_S if full else AUTO_SEARCH_SHORT_BUDGET_S),
+                int(
+                    full_search_budget(identities[registry_id])
+                    if full
+                    else AUTO_SEARCH_SHORT_BUDGET_S
+                ),
             )
             self._search_task = self.hass.async_create_background_task(
                 self._async_search(
@@ -725,7 +756,9 @@ class BeaconClockAutoSearch:
                 identities,
                 ahead_days=AUTO_SEARCH_AHEAD_DAYS,
                 time_budget_seconds=(
-                    AUTO_SEARCH_TIME_BUDGET_S if full else AUTO_SEARCH_SHORT_BUDGET_S
+                    full_search_budget(identities)
+                    if full
+                    else AUTO_SEARCH_SHORT_BUDGET_S
                 ),
                 min_rssi=AUTO_SEARCH_NEAR_MIN_RSSI if full else None,
             )
@@ -766,10 +799,13 @@ class BeaconClockAutoSearch:
             )
             return OUTCOME_FOUND
         if result in (RESULT_NO_MATCH, RESULT_TIME_BUDGET_EXHAUSTED):
+            # Only a full search that covered the whole counter is a finding;
+            # one that ran out of time is not, and the request stands.
+            finding = full and result == RESULT_NO_MATCH
             event.state = STATE_NOT_FOUND
             event.retry = False
-            event.full = full
-            self._raise_issue(registry_id, full=full)
+            event.full = finding
+            self._raise_issue(registry_id, full=finding)
             await self._async_save()
             _LOGGER.info(
                 "Automatic beacon clock search found no clock for device %s "
@@ -921,4 +957,40 @@ class BeaconClockAutoSearch:
             _LOGGER.debug(
                 "Automatic clock search state could not be saved: %s",
                 type(err).__name__,
+            )
+
+
+async def async_remove_clock_search_data(hass: HomeAssistant) -> None:
+    """Delete what the clock searches keep, once the last config entry is gone.
+
+    The repair issues are persistent and the stores outlive unloads on
+    purpose; after the removal of the last entry nothing would close or
+    read them again. Called by ``async_remove_entry`` only when no other
+    entry of the domain remains.
+    """
+    # Imported here: the resolver module imports this one's siblings.
+    from .eid_resolver import ANCHOR_STORAGE_KEY, ANCHOR_STORAGE_VERSION  # noqa: PLC0415
+
+    prefix = f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_"
+    try:
+        issue_ids = [
+            issue_id
+            for domain, issue_id in list(ir.async_get(hass).issues)
+            if domain == DOMAIN and issue_id.startswith(prefix)
+        ]
+    except Exception as err:  # noqa: BLE001 - best effort during removal
+        _LOGGER.debug("Clock search issues could not be listed: %s", type(err).__name__)
+        issue_ids = []
+    for issue_id in issue_ids:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    for version, key in (
+        (AUTO_SEARCH_STORAGE_VERSION, AUTO_SEARCH_STORAGE_KEY),
+        (ANCHOR_STORAGE_VERSION, ANCHOR_STORAGE_KEY),
+    ):
+        store: Store[dict[str, Any]] = Store(hass, version, key)
+        try:
+            await store.async_remove()
+        except Exception as err:  # noqa: BLE001 - best effort during removal
+            _LOGGER.debug(
+                "Clock search store could not be removed: %s", type(err).__name__
             )

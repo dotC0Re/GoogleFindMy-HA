@@ -607,8 +607,9 @@ OPT_SEMANTIC_LOCATIONS: str = "semantic_locations"
 OPT_CONTRIBUTOR_MODE: str = "contributor_mode"
 OPT_IGNORED_DEVICES: str = "ignored_devices"
 OPT_DELETE_CACHES_ON_REMOVE: str = "delete_caches_on_remove"
-# Whether a tracker whose pairing date changed, or that fell silent at home,
-# gets one beacon clock search without a call (``clock_auto_search.py``).
+# Whether a tracker with a new, recent pairing date gets a short beacon clock
+# search without a call, and a repair issue that offers the full search
+# (``clock_auto_search.py``).
 OPT_AUTOMATIC_CLOCK_SEARCH: str = "automatic_clock_search"
 OPT_STALE_THRESHOLD: str = "stale_threshold"
 OPT_SHOW_LOCATION_AGE: str = "show_location_age"

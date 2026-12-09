@@ -1163,3 +1163,105 @@ async def test_a_tracker_that_stops_being_matched_raises_nothing(
     assert harness.search.event_for(DEVICE) is None
     assert harness.resolver.calls == []
     assert harness.issues == {}
+
+
+# --- Review follow-ups: budget, lifecycle, removal ------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_full_search_that_ran_out_of_time_is_no_finding(
+    harness: _Harness,
+) -> None:
+    await harness.not_found()
+    harness.resolver.report = {"result": RESULT_TIME_BUDGET_EXHAUSTED}
+
+    done = await harness.flow().async_step_confirm({})
+    assert done["reason"] == "search_requested"
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+
+    # The counter was not covered: the request stands, no finding.
+    event = harness.search.event_for(DEVICE)
+    assert event is not None
+    assert (event.state, event.retry, event.full) == (STATE_NOT_FOUND, False, False)
+    assert harness.issues[ISSUE_ID]["translation_key"] == "beacon_clock_near_scanner"
+
+
+def test_the_full_budget_grows_with_the_candidate_keys() -> None:
+    budget = clock_auto_search.AUTO_SEARCH_TIME_BUDGET_S
+    one = _identity()
+    same = _identity(canonical_id="account:other-row")
+    other = _identity(identity_key=b"\x02" * 32)
+    assert clock_auto_search.full_search_budget([]) == budget
+    assert clock_auto_search.full_search_budget([one, same]) == budget
+    assert clock_auto_search.full_search_budget([one, same, other]) == 2 * budget
+
+
+@pytest.mark.asyncio
+async def test_the_full_search_gets_the_budget_of_all_its_keys(
+    harness: _Harness,
+) -> None:
+    harness.resolver.identities = [_identity(), _identity(identity_key=b"\x02" * 32)]
+    await harness.not_found()
+
+    await harness.flow().async_step_confirm({})
+    await harness.finish()
+    _identities, options = harness.resolver.calls[-1]
+    assert options["time_budget_seconds"] == (
+        2 * clock_auto_search.AUTO_SEARCH_TIME_BUDGET_S
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_stop_while_loading_arms_no_timer(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = asyncio.Event()
+
+    async def _slow_load(_self: Any) -> Any:
+        await gate.wait()
+        return None
+
+    monkeypatch.setattr(_Store, "async_load", _slow_load)
+    start = asyncio.create_task(harness.search.async_start())
+    await asyncio.sleep(0)
+    # Released while the stored state was still loading.
+    harness.search.stop()
+    gate.set()
+    await start
+
+    assert harness.intervals == []
+
+
+@pytest.mark.asyncio
+async def test_the_removal_of_the_last_entry_deletes_issues_and_stores(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness.issues.update(
+        {ISSUE_ID: {}, f"beacon_clock_not_found_{OTHER}": {}, "other_issue": {}}
+    )
+    monkeypatch.setattr(
+        clock_auto_search.ir,
+        "async_get",
+        lambda _hass: SimpleNamespace(
+            issues={(DOMAIN, issue_id): None for issue_id in harness.issues}
+            | {("other_domain", ISSUE_ID): None}
+        ),
+    )
+    removed: list[str] = []
+
+    class _RemovableStore(_Store):
+        def __init__(self, _hass: Any, _version: int, key: str) -> None:
+            self.key = key
+
+        async def async_remove(self) -> None:
+            removed.append(self.key)
+
+    monkeypatch.setattr(clock_auto_search, "Store", _RemovableStore)
+
+    await clock_auto_search.async_remove_clock_search_data(harness.hass)
+
+    assert set(harness.issues) == {"other_issue"}
+    assert removed == [
+        clock_auto_search.AUTO_SEARCH_STORAGE_KEY,
+        f"{DOMAIN}_eid_clock_anchors",
+    ]

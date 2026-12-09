@@ -337,7 +337,10 @@ def get_proto_decoders() -> Mapping[ProtoDecoderModuleName, ModuleType]:
     return _PROTO_DECODER_CACHE_PROXY
 
 
-from .clock_auto_search import BeaconClockAutoSearch  # noqa: E402
+from .clock_auto_search import (  # noqa: E402
+    BeaconClockAutoSearch,
+    async_remove_clock_search_data,
+)
 from .eid_resolver import GoogleFindMyEIDResolver  # noqa: E402
 from .SpotApi.GetEidInfoForE2eeDevices.get_owner_key import (  # noqa: E402
     forget_owner_key_refresh_state,
@@ -10516,7 +10519,19 @@ async def _async_ensure_shared_eid_resolver(
     # boundary-aligned timer fires after startup/reload.
     await resolver.async_refresh(wait=True)
     # The automatic clock search lives and dies with the resolver it calls.
+    # The refresh above yields: a release may have replaced the resolver in
+    # the bucket meanwhile, so bind to the one that is there now, and replace
+    # an instance that is bound to another one.
+    current = domain_bucket.get(DATA_EID_RESOLVER)
+    if isinstance(current, GoogleFindMyEIDResolver):
+        resolver = current
     auto_search = domain_bucket.get(DATA_CLOCK_AUTO_SEARCH)
+    if (
+        isinstance(auto_search, BeaconClockAutoSearch)
+        and auto_search.resolver is not resolver
+    ):
+        auto_search.stop()
+        auto_search = None
     if not isinstance(auto_search, BeaconClockAutoSearch):
         auto_search = BeaconClockAutoSearch(hass, resolver)
         domain_bucket[DATA_CLOCK_AUTO_SEARCH] = auto_search
@@ -11321,6 +11336,14 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyConfigEntry) -> None:
     ir.async_delete_issue(
         hass, DOMAIN, automatic_polling_notice_issue_id(entry.entry_id)
     )
+
+    # The clock search issues and stores are kept per domain, not per entry:
+    # they go with the last entry.
+    if not any(
+        other.entry_id != entry.entry_id
+        for other in hass.config_entries.async_entries(DOMAIN)
+    ):
+        await async_remove_clock_search_data(hass)
 
     # Owner-key version issues (issue #246) carry entry and version in their id;
     # no poll or push will run again to retire them.
