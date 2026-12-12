@@ -286,6 +286,8 @@ Every candidate reaches the coordinator's record, from which the resolver builds
 
 **Measured (2026-12-12, both trackers above):** the chain from the key from pairing decrypted each rotated key, and `check_device_keys` found all three stored derived keys belonging to it. After the next poll both trackers' own reports decrypted with the rotated key, the warning `All own-report decryptions failed` stopped, and the resolver held both keys. A Bluetooth sighting resolved through the rotated key is not yet observed.
 
+**Observed later the same day (both trackers):** the device list carried the rotated key as the regular encrypted identity key in `encryptedUserSecrets` (its `secretsCreationDate` is the rotation's creation date), and `keyRotationInformation` was empty again; the stored derived keys matched it. The integration wrote nothing to Google, so another client (an owner's or a shared user's Find Hub app) completed the rotation. The rotation list is therefore transient: about a week passed between the creation of the rotated key and this, and the chain above covers that time.
+
 ---
 
 ## S7. Unwanted-Tracking Protections (UT / DULT) `⟦UT_PROTECTION⟧`
