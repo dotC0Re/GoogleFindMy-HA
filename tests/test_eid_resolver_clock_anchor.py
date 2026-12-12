@@ -993,6 +993,100 @@ async def test_cross_check_does_not_match_another_tracker(at: Any) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cross_check_on_another_devices_advertisement_stores_nothing(
+    at: Any,
+) -> None:
+    """``include_matched``: an EID the lookup gave to another device is no anchor.
+
+    Here another device carries the same key on another pairing date, so
+    the tracker's EID resolves to it and, for this device, lies days behind
+    the expectation. The search finds it; nothing is stored and no lock of
+    this device is cleared.
+    """
+    other = _identity(
+        registry_id="reg-other", canonical_id="can-other", pair_date=PAIR_DATE + LAG
+    )
+    resolver = _new_resolver(identities=[other])
+    await resolver.async_refresh(wait=True)
+    eid = _tracker_eid(NOW)
+    match = _hear(resolver, eid)
+    assert match is not None
+    assert match.device_id == "reg-other"
+    await resolver.hass.drain()  # type: ignore[attr-defined]  # the lock's own save
+    locks = dict(resolver._locks)
+
+    report = await _recover(resolver, [_identity()], include_matched=True)
+
+    assert report["result"] == RESULT_MATCH
+    assert report["target_source"] == HEARD_MATCHED
+    assert report["direction"] == "behind"
+    assert report["anchor_stored"] is False
+    assert report["resolvable_now"] is False
+    assert resolver._clock_anchors == {}
+    assert resolver._locks == locks
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_an_unmatched_advertisement_at_the_expected_clock_stores_nothing(
+    at: Any,
+) -> None:
+    """A clock where the pairing date puts it needs no anchor.
+
+    Such an advertisement may have gone unmatched before the lookup held the
+    device's key. An anchor would add nothing the pairing date windows do
+    not build, and storing it would clear the device's lock.
+    """
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    on_time = generate_eid_variant(EIK, _aligned(NOW - PAIR_DATE), LEGACY)
+    assert _hear(resolver, on_time) is not None
+    lock = resolver._locks[REGISTRY_ID]
+    await resolver.hass.drain()  # type: ignore[attr-defined]  # the lock's own save
+    resolver._unresolved_eids.note(on_time, float(NOW))
+
+    report = await _recover(resolver, [_identity()])
+
+    assert report["result"] == RESULT_MATCH
+    assert report["target_source"] == HEARD_UNRESOLVED
+    assert report["direction"] == "as_expected"
+    assert report["anchor_stored"] is False
+    assert report["resolvable_now"] is True
+    assert resolver._clock_anchors == {}
+    assert resolver._locks[REGISTRY_ID] is lock
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_resolvable_now_holds_after_a_long_search(at: Any) -> None:
+    """The matched EID is old by the end of a long search; its windows are not.
+
+    It was heard 40 minutes before the call and the search ran for three
+    hours: the windows around the end of the search have left the EID
+    behind, the windows the anchor builds at the time of the sighting
+    contain its counter.
+    """
+    resolver = _new_resolver()
+    await resolver.async_refresh(wait=True)
+    heard_at = NOW - 40 * 60
+    eid = _tracker_eid(heard_at)
+    resolver._unresolved_eids.note(eid, float(heard_at))
+
+    async def _three_hours(target: Any, *args: Any) -> Any:
+        outcome = target(*args)
+        at(NOW + 3 * 60 * 60)
+        return outcome
+
+    resolver.hass.async_add_executor_job = _three_hours  # type: ignore[method-assign]
+    report = await _recover(resolver, [_identity()])
+
+    assert report["result"] == RESULT_MATCH
+    assert report["anchor_stored"] is True
+    assert eid not in resolver._lookup
+    assert report["resolvable_now"] is True
+
+
+@pytest.mark.asyncio
 async def test_a_matched_advertisement_is_no_unresolved_target_any_more(
     at: Any,
 ) -> None:

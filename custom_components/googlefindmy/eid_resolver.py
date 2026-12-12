@@ -5482,10 +5482,12 @@ class GoogleFindMyEIDResolver:
         clocks of the trackers whose anchor is stored, carried forward to
         now (:meth:`_anchor_search_centres`), each with ``ahead_days`` to
         either side. One clock that was found far from every expectation is
-        then the first place to look for the next tracker. A match is stored
-        as a :class:`ClockAnchor`, the lookup table is rebuilt, and from the
-        next advertisement on the tracker resolves through the normal path,
-        which also creates its lock.
+        then the first place to look for the next tracker. A match on an
+        advertisement that matched no device, with the clock away from the
+        expectation, is stored as a :class:`ClockAnchor`, the lookup table is
+        rebuilt, and from the next advertisement on the tracker resolves
+        through the normal path, which also creates its lock. Any other match
+        is reported and stores nothing (:meth:`_async_apply_clock_match`).
 
         The keys are those the resolver itself would use: every candidate
         identity key of the device, each in every EID variant, forward and
@@ -5555,8 +5557,10 @@ class GoogleFindMyEIDResolver:
             ``counter_zero_date`` (the UTC date on which the found clock
             showed zero, to compare with ``expected_zero_date``),
             ``sighting_age_s``, ``target_source``, ``target_rssi``,
-            ``anchor_stored`` and ``resolvable_now`` (the matched EID is in
-            the lookup).
+            ``anchor_stored`` and ``resolvable_now`` (the regular path reaches
+            the matched EID: it was or is attributed to the device, or the
+            device's windows at the time of the sighting contain its counter;
+            see :meth:`_match_resolvable`).
         """
         self._ensure_cache_defaults()
         if self._clock_search_lock.locked():
@@ -5712,6 +5716,9 @@ class GoogleFindMyEIDResolver:
         report.update(
             await self._async_apply_clock_match(
                 device,
+                key_identity=self._identity_with_key(
+                    identities, identity_keys[outcome.key_index]
+                ),
                 key_bytes=identity_keys[outcome.key_index],
                 matched_eid=matched_eid,
                 counter=outcome.counter,
@@ -5736,6 +5743,24 @@ class GoogleFindMyEIDResolver:
             outcome.duration_s,
         )
         return report
+
+    @staticmethod
+    def _identity_with_key(
+        identities: Sequence[DeviceIdentity], key_bytes: bytes
+    ) -> DeviceIdentity:
+        """Return the identity of the device that carries ``key_bytes``.
+
+        The identity a match was found under, whose windows tell whether the
+        regular path reaches the match. Falls back to the first identity,
+        should none normalize to the key.
+        """
+        for identity in identities:
+            if (
+                identity.registry_id == identities[0].registry_id
+                and _normalize_encrypted_blob(identity.identity_key) == key_bytes
+            ):
+                return identity
+        return identities[0]
 
     @staticmethod
     def _distinct_identity_keys(identities: Sequence[DeviceIdentity]) -> list[bytes]:
@@ -5795,6 +5820,7 @@ class GoogleFindMyEIDResolver:
         self,
         device: DeviceIdentity,
         *,
+        key_identity: DeviceIdentity,
         key_bytes: bytes,
         matched_eid: bytes,
         counter: int,
@@ -5806,9 +5832,15 @@ class GoogleFindMyEIDResolver:
     ) -> dict[str, Any]:
         """Store what a match taught and return the match part of the report.
 
-        A match on an EID the resolver attributed to this device already is
-        the cross-check of the search: the clock is known, nothing is stored.
-        Any other match becomes the device's :class:`ClockAnchor`.
+        Only a match on an advertisement that matched no device, with the
+        clock more than ``_CLOCK_OFFSET_TOLERANCE_S`` from the expectation,
+        becomes the device's :class:`ClockAnchor`. Every other match is
+        reported with ``anchor_stored: False`` and changes nothing. One on an
+        advertisement the resolver had attributed (``include_matched``) is
+        the cross-check of the search, whichever device the attribution
+        named, not a recovery. One at the expected clock (``as_expected``)
+        lies in the windows the pairing date builds already; an anchor there
+        would add nothing and clear the device's lock.
         """
         registry_id = device.registry_id
         # The offset is measured at the sighting, not now: the matched EID
@@ -5832,8 +5864,16 @@ class GoogleFindMyEIDResolver:
             "target_source": source,
             "target_rssi": sighting.rssi,
         }
-        if source == HEARD_MATCHED_THIS_DEVICE:
-            match_report.update(anchor_stored=False, resolvable_now=True)
+        if source != HEARD_UNRESOLVED or direction == "as_expected":
+            match_report.update(
+                anchor_stored=False,
+                resolvable_now=self._match_resolvable(
+                    key_identity,
+                    matched_eid=matched_eid,
+                    counter=counter,
+                    sighting=sighting,
+                ),
+            )
             return match_report
 
         self._clock_anchors[registry_id] = ClockAnchor(
@@ -5860,9 +5900,52 @@ class GoogleFindMyEIDResolver:
         # reach the EID the match was found on.
         await self.async_refresh(wait=True)
         match_report.update(
-            anchor_stored=True, resolvable_now=matched_eid in self._lookup
+            anchor_stored=True,
+            resolvable_now=self._match_resolvable(
+                key_identity,
+                matched_eid=matched_eid,
+                counter=counter,
+                sighting=sighting,
+            ),
         )
         return match_report
+
+    def _match_resolvable(
+        self,
+        identity: DeviceIdentity,
+        *,
+        matched_eid: bytes,
+        counter: int,
+        sighting: HeardEid,
+    ) -> bool:
+        """Return whether the regular path reaches the EID a search matched.
+
+        True when the sighting was attributed to the device, when the lookup
+        attributes the EID to it now, or when the windows the resolver builds
+        for the device's key at the time of the sighting contain the matched
+        counter. The last covers a long search: the matched EID may be up to
+        45 minutes old when the search starts and hours old when it ends, and
+        by then the windows around now have left it behind, although they
+        were built from the same basis.
+        """
+        registry_id = identity.registry_id
+        if registry_id in sighting.device_ids:
+            return True
+        if any(
+            match.device_id == registry_id
+            for match in self._lookup.get(matched_eid, ())
+        ):
+            return True
+        observed_at = int(sighting.observed_at)
+        work_item = self._prepare_work_item(identity, now_unix=observed_at)
+        if work_item is None:
+            return False
+        windows, _invalid_hint = self._compute_time_windows(
+            work_item, now_unix=observed_at, params=self._build_rotation_params()
+        )
+        return any(
+            window.timestamp == counter for spec in windows for window in spec.windows
+        )
 
     def _heard_for_clock_search(
         self, now_wall: float, registry_id: str, *, include_matched: bool
