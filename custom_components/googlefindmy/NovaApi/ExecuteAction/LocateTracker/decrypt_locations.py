@@ -736,15 +736,13 @@ async def _unwrap_encrypted_identity_key(
 
 
 def rotated_encrypted_identity_keys(device_registration: Any) -> list[bytes]:
-    """Return the encrypted identity keys listed as rotated for a tracker.
+    """Return a tracker's rotated encrypted identity keys, oldest first.
 
     They are the ``encryptedEIK`` values of ``keyRotationInformation``
     (field 29 of ``DeviceRegistration``, bytes holding a
-    ``KeyRotationInformation`` message). Field names and meaning come from a
-    reverse-engineered schema. Observed on two trackers: ``encryptedUserSecrets``
-    still held the identity key from pairing, and one rotated key was listed
-    here, created on the day the tracker's own reports stopped decrypting
-    with the key from pairing.
+    ``KeyRotationInformation`` message), ordered by their ``creationDate``
+    (stable for equal dates). Field names come from a reverse-engineered
+    schema (``docs/FMDN.md``, S6.4).
 
     Returns an empty list when the field is absent, empty or does not parse;
     nothing is guessed from a blob of another form.
@@ -757,41 +755,51 @@ def rotated_encrypted_identity_keys(device_registration: Any) -> list[bytes]:
         message.ParseFromString(bytes(blob))
     except Exception:  # noqa: BLE001 - a blob of another form is no key
         return []
-    return [
-        bytes(entry.encryptedEIK) for entry in message.rotatedEIKs if entry.encryptedEIK
-    ]
-
-
-async def async_rotated_identity_keys(
-    device_registration: Any, *, cache: TokenCache, device_id: str | None = None
-) -> list[bytes]:
-    """Decrypt the rotated identity keys of a tracker with the owner key.
-
-    Uses the unwrap of the paired key's early path, which has no side
-    effects: a key that does not decrypt is left out. The full retrieval
-    (``async_retrieve_identity_key``) is deliberately not used, because on
-    failure it may clear cached account keys, which a reverse-engineered
-    field must never cause.
-    """
-    keys: list[bytes] = []
-    for blob in rotated_encrypted_identity_keys(device_registration):
-        key = await _unwrap_encrypted_identity_key(
-            blob, cache=cache, device_id=device_id
+    entries = [
+        (
+            entry.creationDate.seconds if entry.HasField("creationDate") else 0,
+            bytes(entry.encryptedEIK),
         )
-        if key is not None and key not in keys:
-            keys.append(key)
-    return keys
+        for entry in message.rotatedEIKs
+        if entry.encryptedEIK
+    ]
+    return [encrypted for _created, encrypted in sorted(entries, key=lambda e: e[0])]
 
 
-async def async_unwrap_identity_key(
-    blob: bytes, *, cache: TokenCache, device_id: str | None = None
-) -> bytes | None:
-    """Decrypt one 60-byte encrypted identity key with the owner key.
+def rotated_identity_keys(
+    device_registration: Any, paired_keys: Sequence[bytes]
+) -> dict[bytes, bytes]:
+    """Decrypt a tracker's rotated identity keys along their chain.
 
-    The side-effect-free unwrap of the early path, for callers outside this
-    module (the key check); ``None`` when it does not decrypt.
+    Each rotated key is encrypted like the key from pairing (``decrypt_eik``),
+    but under SHA-256 of the identity key before it instead of the owner key,
+    so every holder of the previous key can follow a rotation; the scheme is
+    the one leonboe1/Spot implements (``LocalFindMyDevice.swift``). The chain
+    starts at each 32-byte key of ``paired_keys`` in turn and runs through the
+    rotated keys oldest first; it ends at the first key that does not
+    decrypt.
+
+    Returns each rotated encrypted key that decrypted, mapped to its identity
+    key, in chain order. Pure computation: no request, no cache, no log.
     """
-    return await _unwrap_encrypted_identity_key(blob, cache=cache, device_id=device_id)
+    encrypted_keys = rotated_encrypted_identity_keys(device_registration)
+    keys: dict[bytes, bytes] = {}
+    if not encrypted_keys:
+        return keys
+    for paired in paired_keys:
+        previous = bytes(paired)
+        if len(previous) != _EIK_LEN:
+            continue
+        for encrypted in encrypted_keys:
+            try:
+                key = decrypt_eik(hashlib.sha256(previous).digest(), encrypted)
+            except Exception:  # noqa: BLE001 - not this chain
+                break
+            if not isinstance(key, (bytes, bytearray)) or len(key) != _EIK_LEN:
+                break
+            keys.setdefault(encrypted, bytes(key))
+            previous = bytes(key)
+    return keys
 
 
 def _status_name_safe(code: Any) -> str:
@@ -1889,13 +1897,16 @@ async def async_decrypt_location_response_locations(  # noqa: PLR0912, PLR0915
     else:
         identity_key_candidates = retrieved_candidates
 
-    # Rotated identity keys go after the paired key: they are only tried when
-    # it fails, and as candidates they reach the payload, so the Bluetooth
-    # matching derives EIDs from them too. A failure here must not cost the
-    # paired key's decryption, so it is logged and skipped.
+    # Rotated identity keys go after the key from pairing: they are only
+    # tried when it fails, and as candidates they reach the payload, so the
+    # Bluetooth matching derives EIDs from them too (docs/FMDN.md, S6.4). A
+    # failure here must not cost the paired key's decryption.
     try:
-        rotated_keys = await async_rotated_identity_keys(
-            device_registration, cache=cache, device_id=canonic_id
+        rotated_keys = list(
+            rotated_identity_keys(
+                device_registration,
+                [bytes(key) for key in identity_key_candidates if key is not None],
+            ).values()
         )
     except Exception as exc:  # noqa: BLE001 - best effort, see above
         _LOGGER.debug("Rotated identity keys skipped: %s", type(exc).__name__)
