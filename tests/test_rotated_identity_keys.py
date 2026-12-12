@@ -6,19 +6,27 @@ A tracker whose identity key Google rotated keeps the key from pairing in
 encrypted under SHA-256 of the key before it (the scheme leonboe1/Spot
 implements). The decrypt path follows that chain and puts the newest rotated
 key in front of the key from pairing unless the stored derived keys
-contradict it. All key bytes here are arbitrary test values.
+contradict it; the key check reports whether the stored derived keys belong
+to a rotated key. All key bytes here are arbitrary test values.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from custom_components.googlefindmy.FMDNCrypto.sha import calculate_truncated_sha256
+from custom_components.googlefindmy.key_check import (
+    async_check_device_keys,
+    fingerprint,
+    registration_report,
+)
 from custom_components.googlefindmy.KeyBackup.cloud_key_decryptor import (
     decrypt_eik,
     encrypt_aes_gcm,
@@ -465,3 +473,87 @@ async def test_a_failing_rotation_lookup_does_not_cost_the_paired_key(
 
     assert tried == [PAIRED_KEY]
     assert result[0]["identity_key_candidates"] == [PAIRED_KEY]
+
+
+# --- the key check ---
+
+
+def test_the_report_tells_which_key_the_derived_keys_belong_to() -> None:
+    encrypted = _wrap(ROTATED_KEY, PAIRED_KEY)
+    foreign = _wrap(ROTATED_KEY, UNRELATED_KEY)
+    registration = _registration(
+        (encrypted, DAY_ONE), (foreign, DAY_THREE), derived_from=ROTATED_KEY
+    )
+
+    report = registration_report(
+        registration,
+        [PAIRED_KEY],
+        decrypt_locations.rotated_identity_keys(registration, [PAIRED_KEY]),
+    )
+
+    assert report["derived_keys"]["ring_key"]["matches"] is False
+    first, second = report["key_rotation"]["rotated_keys"]
+    assert first["decrypted"] is True
+    assert first["fingerprint"] == fingerprint(ROTATED_KEY)
+    assert {name: item["matches"] for name, item in first["derived_keys"].items()} == {
+        "recovery_key": True,
+        "ring_key": True,
+        "unwanted_tracking_key": True,
+    }
+    assert second == {
+        "encrypted_key_length": 60,
+        "creation_date": "2026-12-07",
+        "rotation_request_date": None,
+        "decrypted": False,
+        "fingerprint": None,
+        "derived_keys": None,
+    }
+    text = json.dumps(report)
+    for value in (PAIRED_KEY, ROTATED_KEY, encrypted, foreign):
+        assert value.hex() not in text
+        assert repr(value) not in text
+
+
+def test_without_decryption_the_rotated_entries_keep_their_old_form() -> None:
+    registration = _registration(
+        (_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE), derived_from=PAIRED_KEY
+    )
+    (entry,) = registration_report(registration, [PAIRED_KEY])["key_rotation"][
+        "rotated_keys"
+    ]
+    assert set(entry) == {
+        "encrypted_key_length",
+        "creation_date",
+        "rotation_request_date",
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_check_follows_the_chain_from_the_fresh_key() -> None:
+    registration = _registration(
+        (_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE), derived_from=ROTATED_KEY
+    )
+
+    async def decrypt(_blob: bytes, _version: int | None) -> list[bytes]:
+        return [PAIRED_KEY]
+
+    async def fetch() -> Any:
+        device_list = DeviceUpdate_pb2.DevicesList()
+        device = device_list.deviceMetadata.add()
+        device.identifierInformation.canonicIds.canonicId.add().id = "device-1"
+        device.information.deviceRegistration.CopyFrom(registration)
+        return device_list
+
+    report = await async_check_device_keys(
+        SimpleNamespace(_device_location_data={}, data=[], _last_device_list=[]),
+        canonical_id=CANONICAL_ID,
+        registry_id=None,
+        resolver_identities=[],
+        decrypt=decrypt,
+        fetch_device_list=fetch,
+    )
+
+    (entry,) = report["registration"]["key_rotation"]["rotated_keys"]
+    assert entry["decrypted"] is True
+    assert entry["fingerprint"] == fingerprint(ROTATED_KEY)
+    assert entry["derived_keys"]["ring_key"]["matches"] is True
