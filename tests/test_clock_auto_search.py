@@ -365,6 +365,26 @@ async def test_a_missing_pairing_date_is_no_change(harness: _Harness) -> None:
     assert harness.search.event_for(DEVICE) is not None
 
 
+@pytest.mark.asyncio
+async def test_a_pairing_date_that_goes_back_and_forth_raises_nothing_again(
+    harness: _Harness,
+) -> None:
+    # P, then an earlier fallback date A while the pairing date is missing,
+    # then P again: the event of P and its issue stand, nothing searches again.
+    failed_at = await harness.not_found()
+    event = harness.search.event_for(DEVICE)
+    saves = _Store.saves
+    for step, pair_date in enumerate((PAIR_DATE - 5 * DAY, PAIR_DATE), start=1):
+        harness.resolver.identities = [_identity(pair_date=pair_date)]
+        await harness.tick(failed_at + 60 * step)
+        assert harness.search.event_for(DEVICE) is event
+        assert set(harness.issues) == {ISSUE_ID}
+    await harness.finish()
+    assert len(harness.resolver.calls) == 1
+    assert _Store.saves == saves
+    assert _Store.payload["devices"][DEVICE]["pair_date"] == PAIR_DATE
+
+
 # --- Waiting -------------------------------------------------------------------
 
 

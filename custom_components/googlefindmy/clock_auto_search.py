@@ -261,8 +261,11 @@ class DeviceRecord:
     """What is remembered about one device.
 
     Attributes:
-        pair_date: Pairing date last seen for the device, ``None`` if it never
-            reported one.
+        pair_date: Latest pairing date seen for the device, ``None`` if it
+            never reported one. An earlier date reported later does not
+            replace it: the coordinator falls back to another date of the
+            device while its pairing date is missing for a moment, and a
+            date that went back and forth must not raise the event again.
         event: The open or failed event, ``None`` if there is none.
     """
 
@@ -540,7 +543,13 @@ class BeaconClockAutoSearch:
                 # Missing for a moment is not a change (as for the anchor).
                 continue
             record = self._records.get(registry_id)
-            if record is not None and record.pair_date == pair_date:
+            if (
+                record is not None
+                and record.pair_date is not None
+                and pair_date <= record.pair_date
+            ):
+                # The same date, or an earlier one (``DeviceRecord``): only
+                # the latest date seen is remembered.
                 continue
             raises = pair_date_raises_event(record, pair_date, now=now_s)
             if record is None:
