@@ -365,7 +365,7 @@
           "google_home_filter_keywords": "Słowa kluczowe filtra (oddzielone przecinkami)",
           "enable_stats_entities": "Twórz encje statystyczne",
           "delete_caches_on_remove": "Usuń pamięć podręczną podczas usuwania wpisu",
-          "automatic_clock_search": "Search a tracker's beacon clock automatically",
+          "automatic_clock_search": "Automatycznie wyszukuj zegar beacona lokalizatora",
           "map_view_token_expiration": "Włącz wygasanie tokenu widoku mapy",
           "map_view_enabled": "Włącz widok mapy",
           "contributor_mode": "Tryb raportowania lokalizacji",
@@ -380,7 +380,7 @@
           "outlier_hold_enabled": "Gdy opcja jest włączona (domyślnie), pojedynczy raport z sieci jest wstrzymywany zamiast wyświetlany, jeśli jest mniej dokładny niż 75 m, co najmniej czterokrotnie mniej dokładny niż bieżąca pozycja, leży nie dalej niż dziesięciokrotność jego własnej niedokładności i wyprowadziłby lokalizator ze strefy, w której się znajduje. Decyduje następny raport: jeśli również leży poza tą strefą, jest wyświetlany, a wstrzymany raport jest odrzucany; jeśli wrócił do strefy, wstrzymany raport jest odrzucany. Jeśli w ciągu 30 minut nie nadejdzie żaden raport, wstrzymany raport jest wyświetlany, a czujnik 'Stan wstrzymania' urządzenia oznacza go jako niepotwierdzony do czasu następnego raportu. Raporty samego urządzenia nigdy nie są wstrzymywane, a opcja 'Odrzucaj niedokładną lokalizację, która wyparłaby lepszą' pozostaje bez zmian. Gdy zmienisz dowolne ustawienie, także wyłączając tę opcję, wstrzymany raport zostanie odrzucony.",
           "zone_snap_enabled": "Gdy opcja jest włączona (domyślnie), pokazywana pozycja pozostaje w strefie, do której Home Assistant przypisuje lokalizator. Dotyczy to tylko sytuacji, gdy zmierzony punkt leży poza okręgiem tej strefy i w żadnej innej strefie (strefy pasywne się nie liczą), oraz tylko zmierzonych pozycji ze zmierzoną dokładnością, a nie dokładności szacowanych ani miejsc ustawionych przez ciebie. Punkt jest przesuwany najwyżej o swoją dokładność, do miejsca w strefie położonego najbliżej ostatnio pokazanego punktu. Stan i dokładność pozostają bez zmian, a pomiar jest nadal dostępny w atrybutach measured_latitude i measured_longitude. Gdy lokalizator opuści strefę, pokazywana jest zmierzona pozycja.",
           "delete_caches_on_remove": "Usuwa buforowane tokeny i metadane urządzeń podczas usuwania tego wpisu.",
-          "automatic_clock_search": "Gdy włączone (domyślnie), integracja krótko (około 30 sekund) wyszukuje zegar beacona lokalizatora po tym, jak Google zgłosi dla niego nową datę parowania, a lokalizator zgłasza się z domu, ale nie jest przypisywany przez Bluetooth. Jeśli nic nie znajdzie, naprawa prosi o umieszczenie lokalizatora obok skanera Bluetooth; dopiero Twoje potwierdzenie uruchamia pełne wyszukiwanie, które może obciążać jeden rdzeń procesora do dwóch godzin. Żadne wyszukiwanie niczego nie wysyła ani nie powtarza się samo. Gdy wyłączone, wyszukuje tylko akcja googlefindmy.recover_beacon_clock.",
+          "automatic_clock_search": "Gdy włączone (domyślnie), integracja krótko (około 30 sekund) wyszukuje zegar beacona lokalizatora po tym, jak Google zgłosi dla niego nową datę parowania, a lokalizator zgłasza się z domu, ale nie jest przypisywany przez Bluetooth. Jeśli nic nie znajdzie, naprawa prosi o umieszczenie lokalizatora obok skanera Bluetooth; dopiero Twoje potwierdzenie uruchamia pełne wyszukiwanie, które może obciążać jeden rdzeń procesora do dwóch godzin. Żadne wyszukiwanie niczego nie wysyła ani nie powtarza się samo. Gdy wyłączone, wyszukuje tylko akcja googlefindmy.recover_beacon_clock. Wyłączenie zamyka też jej otwarte naprawy.",
           "map_view_token_expiration": "Po włączeniu tokeny widoku mapy wygasają po 1 tygodniu. Po wyłączeniu (domyślnie) nie wygasają.",
           "map_view_enabled": "Domyślnie włączone. Po wyłączeniu żądania widoku mapy są odrzucane jak przy nieprawidłowym tokenie, a linki urządzeń są usuwane. Nie unieważnia istniejących linków; jeśli link mógł wyciec, użyj 'Włącz wygasanie tokenu widoku mapy' (do dwóch tygodni, jeśli było już włączone).",
           "contributor_mode": "Wybierz, jak urządzenie współpracuje z siecią Google (domyślnie Wszystkie obszary w trybie crowdsourcingu lub tylko obszary o dużym ruchu).",
@@ -1071,7 +1071,7 @@
         },
         "abort": {
           "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "integration_not_loaded": "Integracja nie jest załadowana lub wciąż się uruchamia, więc nie można zażądać wyszukiwania. Załaduj ją, poczekaj chwilę i spróbuj ponownie.",
           "automatic_search_off": "Automatyczne wyszukiwanie zegara beacona jest wyłączone dla tego konta, więc nie zażądano wyszukiwania, a ta naprawa została zamknięta. Akcja googlefindmy.recover_beacon_clock nadal wyszukuje na żądanie."
         }
       }
@@ -1087,7 +1087,7 @@
         },
         "abort": {
           "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "integration_not_loaded": "Integracja nie jest załadowana lub wciąż się uruchamia, więc nie można zażądać wyszukiwania. Załaduj ją, poczekaj chwilę i spróbuj ponownie.",
           "automatic_search_off": "Automatyczne wyszukiwanie zegara beacona jest wyłączone dla tego konta, więc nie zażądano wyszukiwania, a ta naprawa została zamknięta. Akcja googlefindmy.recover_beacon_clock nadal wyszukuje na żądanie."
         }
       }
