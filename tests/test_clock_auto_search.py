@@ -160,6 +160,8 @@ class _Harness:
         # any cloud position.
         self.rows: dict[str, Any] = {}
         self.everybody_home = True
+        # Google ids the coordinator double puts on the phone route.
+        self.phone_route: set[str] = set()
         self.clock = NOW
         self.zones: dict[str, Any] = {
             "zone.home": SimpleNamespace(
@@ -226,6 +228,10 @@ class _Harness:
         self.resolver = _Resolver()
         self.search = BeaconClockAutoSearch(self.hass, self.resolver)
         self.hass.data[DOMAIN][DATA_CLOCK_AUTO_SEARCH] = self.search
+
+    def is_on_phone_route(self, device_id: str) -> bool:
+        """Coordinator double: whether the device list makes it a phone."""
+        return device_id in self.phone_route
 
     def get_device_location_data(self, device_id: str) -> Any:
         """Coordinator double: the cached cloud row of a device."""
@@ -383,6 +389,45 @@ async def test_a_pairing_date_that_goes_back_and_forth_raises_nothing_again(
     assert len(harness.resolver.calls) == 1
     assert _Store.saves == saves
     assert _Store.payload["devices"][DEVICE]["pair_date"] == PAIR_DATE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phone", ["device type", "phone route"])
+async def test_a_phone_raises_no_event(harness: _Harness, phone: str) -> None:
+    # A phone is at home by its own reports and never heard as an FMDN frame.
+    if phone == "device type":
+        harness.resolver.identities = [_identity(device_type=20)]
+    else:
+        harness.phone_route.add(DEVICE)
+    await harness.search.async_start()
+    for now in (NOW, NOW + AUTO_SEARCH_GRACE_S, NOW + DAY):
+        await harness.tick(now)
+    await harness.finish()
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
+    assert harness.issues == {}
+    # The date is remembered all the same.
+    assert _Store.payload["devices"][DEVICE]["pair_date"] == PAIR_DATE
+
+
+@pytest.mark.asyncio
+async def test_the_stored_event_of_a_phone_is_dropped_with_its_issue(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    # Classified as a phone after the event was raised (or by a later version).
+    harness.phone_route.add(DEVICE)
+    await harness.tick(failed_at + 60)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.issues == {}
+
+
+@pytest.mark.parametrize("device_type", [None, 0, 1, 2, 26])
+def test_trackers_and_headphones_may_advertise(
+    harness: _Harness, device_type: int | None
+) -> None:
+    identity = _identity(device_type=device_type)
+    assert harness.search._advertises_fmdn(identity) is True
 
 
 # --- Waiting -------------------------------------------------------------------

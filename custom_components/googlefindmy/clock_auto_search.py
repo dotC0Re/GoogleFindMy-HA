@@ -81,10 +81,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant
 from homeassistant.helpers import device_registry as dr
@@ -106,6 +106,7 @@ from .eid_clock_recovery import (
     RESULT_TIME_BUDGET_EXHAUSTED,
     SEARCH_AHEAD_MAX_DAYS,
 )
+from .phone_identity import is_phone_id
 
 if TYPE_CHECKING:
     from .coordinator.main import DeviceIdentity
@@ -165,6 +166,10 @@ def full_search_budget(identities: Sequence[DeviceIdentity]) -> float:
 AUTO_SEARCH_PRESENCE_MAX_AGE_S: Final = 3600
 
 HOME_ZONE_ENTITY_ID: Final = "zone.home"
+
+# ``SpotDeviceType.DEVICE_TYPE_PHONE`` (``DeviceUpdate.proto``), the value the
+# coordinator classifies as a phone as well.
+_DEVICE_TYPE_PHONE: Final = 20
 
 TRIGGER_PAIR_DATE: Final = "pair_date"
 
@@ -326,6 +331,15 @@ def _wait_over(event: SearchEvent, now_s: int) -> str | None:
     if now_s - event.created > AUTO_SEARCH_WAIT_LIMIT_S:
         return "waited too long"
     return None
+
+
+def _google_id(identity: DeviceIdentity) -> str:
+    """Return the id the coordinator keys a device by.
+
+    That is the Google id without the account prefix a canonical id may
+    carry.
+    """
+    return str(identity.canonical_id).rsplit(":", 1)[-1]
 
 
 def beacon_clock_not_found_issue_id(registry_id: str) -> str:
@@ -556,8 +570,10 @@ class BeaconClockAutoSearch:
                 record = self._records[registry_id] = DeviceRecord()
             record.pair_date = pair_date
             changed = True
-            if not raises or not self._entry_enabled(
-                getattr(identity, "config_entry_id", None)
+            if (
+                not raises
+                or not self._entry_enabled(getattr(identity, "config_entry_id", None))
+                or not self._advertises_fmdn(identity)
             ):
                 continue
             # A new provisioning replaces whatever was open for the old one.
@@ -611,18 +627,21 @@ class BeaconClockAutoSearch:
 
         A failed event stands until the device is matched; a pending one
         also ends when it waited too long (``_wait_over``) or was switched
-        off.
+        off. Either ends when the device turns out to send no FMDN frames
+        (``_advertises_fmdn``).
         """
         sighting = self._resolver.last_confirmed_sighting(registry_id)
         since = event.pair_date if event.pair_date is not None else event.created
         if sighting is not None and sighting.observed_at >= since:
             return "matched by the regular lookup"
+        device_identities = identities.get(registry_id)
+        if device_identities and not self._advertises_fmdn(device_identities[0]):
+            return "the device sends no FMDN frames"
         if event.state != STATE_PENDING:
             return None
         waited = _wait_over(event, now_s)
         if waited is not None:
             return waited
-        device_identities = identities.get(registry_id)
         if device_identities and not self._entry_enabled(
             getattr(device_identities[0], "config_entry_id", None)
         ):
@@ -710,21 +729,47 @@ class BeaconClockAutoSearch:
             return False
         return self._present_at_home(identity, now_s)
 
-    def _cloud_row(self, identity: DeviceIdentity) -> Mapping[str, Any] | None:
-        """Return the cached cloud location row of a device, if there is one."""
+    def _coordinator_method(
+        self, identity: DeviceIdentity, name: str
+    ) -> Callable[[str], Any] | None:
+        """Return a method of the device's coordinator, ``None`` without one."""
         bucket = self.hass.data.get(DOMAIN)
         entries = bucket.get("entries") if isinstance(bucket, Mapping) else None
         if not isinstance(entries, Mapping):
             return None
         runtime = entries.get(getattr(identity, "config_entry_id", None))
         for holder in (runtime, getattr(runtime, "coordinator", None)):
-            reader = getattr(holder, "get_device_location_data", None)
-            if callable(reader):
-                # The coordinator keys its rows by the Google id without the
-                # account prefix a canonical id may carry.
-                row = reader(str(identity.canonical_id).rsplit(":", 1)[-1])
-                return row if isinstance(row, Mapping) else None
+            method = getattr(holder, name, None)
+            if callable(method):
+                return cast("Callable[[str], Any]", method)
         return None
+
+    def _cloud_row(self, identity: DeviceIdentity) -> Mapping[str, Any] | None:
+        """Return the cached cloud location row of a device, if there is one."""
+        reader = self._coordinator_method(identity, "get_device_location_data")
+        if reader is None:
+            return None
+        row = reader(_google_id(identity))
+        return row if isinstance(row, Mapping) else None
+
+    def _advertises_fmdn(self, identity: DeviceIdentity) -> bool:
+        """Return whether the device may send the FMDN frames a search compares.
+
+        A phone does not: it is located by its own reports, so it is at home
+        by them while nothing of it is ever heard as an FMDN frame, and a
+        search would end in a repair issue without a cause. A phone is what
+        the coordinator takes for one: the phone device type, a phone row id,
+        or a device on the phone route (the device list offers the phone
+        locate action for it). Every other device may advertise; headphones
+        and earbuds with a tracker do.
+        """
+        if getattr(identity, "device_type", None) == _DEVICE_TYPE_PHONE:
+            return False
+        google_id = _google_id(identity)
+        if is_phone_id(google_id):
+            return False
+        on_phone_route = self._coordinator_method(identity, "is_on_phone_route")
+        return not (on_phone_route is not None and on_phone_route(google_id))
 
     def _present_at_home(  # noqa: PLR0911 - fails closed, one reason per exit
         self, identity: DeviceIdentity, now_s: int
