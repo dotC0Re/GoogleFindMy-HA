@@ -1,7 +1,7 @@
 # Google Find My Device login (add-on)
 
 This add-on runs the one-time Google sign-in of the
-[Google Find My Device integration](https://github.com/jleinenbach/GoogleFindMy-HA)
+[Google Find My Device integration](https://github.com/BSkando/GoogleFindMy-HA)
 on your Home Assistant host. It is meant for Home Assistant OS and Supervised
 installations, where you cannot start the integration's Docker login helper
 (`custom_components/googlefindmy/docker-login/`) yourself.
@@ -16,7 +16,7 @@ runs inside the add-on; you drive it from your browser through a noVNC viewer.
 > Supervised yet: it was tested only as a plain Docker container on one amd64
 > host, and its image build is checked for amd64 and aarch64 in CI. Please report
 > problems and successes in the
-> [issue tracker](https://github.com/jleinenbach/GoogleFindMy-HA/issues).
+> [issue tracker](https://github.com/BSkando/GoogleFindMy-HA/issues).
 
 ## Before you install
 
@@ -30,7 +30,7 @@ runs inside the add-on; you drive it from your browser through a noVNC viewer.
 
 ## Installation
 
-[![Open your Home Assistant instance and show the add app repository dialog with this repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fjleinenbach%2FGoogleFindMy-HA)
+[![Open your Home Assistant instance and show the add app repository dialog with this repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FBSkando%2FGoogleFindMy-HA)
 
 The button opens your Home Assistant with this repository pre-filled. Without it:
 
@@ -39,7 +39,7 @@ The button opens your Home Assistant with this repository pre-filled. Without it
    store**).
 2. Open the menu (three dots, top right) → **Repositories**.
 3. Add this repository URL:
-   `https://github.com/jleinenbach/GoogleFindMy-HA`
+   `https://github.com/BSkando/GoogleFindMy-HA`
 4. Find **Google Find My Device login** in the store and install it.
 
 ## Options
@@ -64,8 +64,11 @@ The button opens your Home Assistant with this repository pre-filled. Without it
    empty) and enter the password.
    With `novnc_host` set the address starts with `https://`; your browser warns
    about the self-signed certificate once, which is expected.
-4. Sign in to Google in the viewer. The integration then reads the key vault,
-   which may ask you to sign in a second time.
+4. Wait until the Google sign-in page opens by itself in the viewer; on a slow
+   machine this can take a few minutes. Sign in on that page and do not open
+   another address, such as the Gmail website: the login waits for the result of
+   the page it opened. The integration then reads the key vault, which may ask you
+   to sign in a second time.
 5. When the log shows `Goodbye!`, the sign-in is complete. The add-on then
    stops; stop it yourself if it keeps running.
 
@@ -98,6 +101,10 @@ To let the integration pick up a renewed file by itself later, add
   Check `google_email`, or enable `reauth` to switch to the signed-in account.
   After such a switch, set `google_email` to the new account before the next
   start.
+- *The signed-in account could not be checked:* the Google page did not finish
+  loading within two minutes. The result of sign-in 1 of 2 is kept; start the
+  add-on again. If it happens every time, run the login on another computer, as
+  described in the README of the integration.
 
 The log never shows a value from `secrets.json`; account addresses appear
 masked.

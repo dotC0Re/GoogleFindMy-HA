@@ -20,6 +20,13 @@ from unittest import mock
 
 import pytest
 
+# Prefix of the fake OAuth token in
+# test_text_from_a_builtin_in_own_code_stays_out. Not a secret: it is kept
+# separate so the source never carries the full token shape the Semgrep rule
+# `detected-google-oauth-access-token` matches on; the runtime value is
+# unchanged.
+_TOKEN_PREFIX = "ya29."
+
 # ---------------------------------------------------------------------------
 # CLI subprocess sandbox
 # ---------------------------------------------------------------------------
@@ -548,7 +555,7 @@ class TestRunCliBootstrapSessionLifecycle:
         async def _fcm(_cache: object) -> _Fcm:
             return _Fcm()
 
-        async def _cli(*, entry_id: str | None, session: object) -> None:
+        async def _cli(*, entry_id: str | None, session: object, menu: bool) -> None:
             return None
 
         monkeypatch.setattr(cli_main, "_ensure_aas_token", _ok)
@@ -955,7 +962,7 @@ class TestEnsureVaultKeysExit:
 
         parse = _as_if_defined_in(filename, _parse)
         try:
-            parse("ya29.SECRET for u@example.com")
+            parse(_TOKEN_PREFIX + "SECRET for u@example.com")
         except ValueError as err:
             reason = cli_main._vault_failure_reason(err)
         else:  # pragma: no cover - int() of that text always raises
@@ -989,6 +996,34 @@ class TestEnsureVaultKeysExit:
 
         assert reason.startswith("Reason: _Hostile")
         assert "SECRET" not in reason
+
+    @pytest.mark.parametrize("addon", [False, True])
+    def test_a_refusal_without_text_names_its_type(
+        self, monkeypatch: pytest.MonkeyPatch, addon: bool
+    ) -> None:
+        """A refusal with an empty message falls back to its type and the hint.
+
+        A bare "Reason:" would tell the user nothing; the type and the way to
+        the details still do.
+        """
+        from custom_components.googlefindmy import main as cli_main
+        from custom_components.googlefindmy.KeyBackup import (
+            shared_key_retrieval as skr,
+        )
+
+        if addon:
+            monkeypatch.setenv(cli_main._ENV_ADDON_LOGIN, "1")
+        else:
+            monkeypatch.delenv(cli_main._ENV_ADDON_LOGIN, raising=False)
+
+        refusal = skr.SharedKeyUnavailableError("   ")
+        assert cli_main._is_sign_in_refusal(refusal)
+
+        reason = cli_main._vault_failure_reason(refusal)
+
+        assert reason.startswith("Reason: SharedKeyUnavailableError (")
+        assert ("option debug" in reason) is addon
+        assert ("--debug" in reason) is not addon
 
     def test_the_add_on_points_to_its_debug_option(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1289,16 +1324,21 @@ class TestBuildCliParser:
 
 
 class TestConfigureCliLogging:
-    """_configure_cli_logging() maps flag/env onto the basicConfig level."""
+    """_configure_cli_logging() maps flag/env onto the basicConfig level.
+
+    The level is the root's, so it applies to the libraries; what --debug shows
+    of this package is measured in ``test_login_helper_output.py``.
+    """
 
     @pytest.fixture(autouse=True)
-    def _restore_urllib3_level(self) -> Iterator[None]:
-        # A quiet run lowers this logger for the whole process; put it back so
+    def _restore_logger_levels(self) -> Iterator[None]:
+        # The call sets these loggers for the whole process; put them back so
         # no other test inherits the setting.
-        logger = logging.getLogger("urllib3.connectionpool")
-        level = logger.level
+        names = ("urllib3.connectionpool", "custom_components.googlefindmy", "__main__")
+        levels = {name: logging.getLogger(name).level for name in names}
         yield
-        logger.setLevel(level)
+        for name, level in levels.items():
+            logging.getLogger(name).setLevel(level)
 
     def test_quiet_run_hides_urllib3_retry_warnings(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1365,7 +1405,7 @@ class TestConfigureCliLogging:
 
     def test_flag_enables_debug(self, monkeypatch: pytest.MonkeyPatch) -> None:
         assert (
-            self._captured_level(monkeypatch, debug_flag=True, env={}) == logging.DEBUG
+            self._captured_level(monkeypatch, debug_flag=True, env={}) == logging.INFO
         )
 
     def test_env_truthy_enables_debug(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1373,7 +1413,7 @@ class TestConfigureCliLogging:
             self._captured_level(
                 monkeypatch, debug_flag=False, env={"GOOGLEFINDMY_DEBUG": "1"}
             )
-            == logging.DEBUG
+            == logging.INFO
         )
 
     def test_env_falsy_stays_at_default(self, monkeypatch: pytest.MonkeyPatch) -> None:

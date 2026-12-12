@@ -90,9 +90,9 @@ violation for a guard) live under `tests/fixtures/<name>/` with an
 `__init__.py` that says what they are for, each file carrying the
 repository-relative path header like every other test file. Keep the
 `test_*.py` and `*_test.py` naming away from them: pytest collects nothing
-there, `ruff` reads all of it. The six instances are `tests/fixtures/registry_guard_probe/`,
+there, `ruff` reads all of it. The seven instances are `tests/fixtures/registry_guard_probe/`,
 `tests/fixtures/kill_probe/`, `tests/fixtures/map_tiles_probe/`, `tests/fixtures/stop_probe/`,
-`tests/fixtures/undefined_alias_probe/` and `tests/fixtures/socket_guard_probe/`; source held in a string literal inside a
+`tests/fixtures/undefined_alias_probe/`, `tests/fixtures/socket_guard_probe/` and `tests/fixtures/semgrep_stub/`; source held in a string literal inside a
 test is read by no linter, and a typo there surfaces only as a broken child at
 run time.
 
@@ -628,7 +628,29 @@ follows the rule above: `sys.modules` is only touched through `monkeypatch`, in
 a fixture, never at import time. `tests/test_services_permissions.py`
 (`_fresh_import`, `services_module`) is the reference, and
 `tests/test_services_permissions_teardown.py` sorts after it and checks from the
-stub world that `services` is bound to the stubs again.
+stub world that `services` is bound to the stubs again. The check needs both
+files in one process: under pytest-xdist, `tests/conftest.py` keeps them in one
+work unit (`_XDIST_SHARED_FILE_SCOPES`, effective with `--dist loadfile`, the
+`addopts` default), and the probe fails when the permission tests were
+collected but did not run before it in the same process. A run with `-n` and
+another distribution mode that splits the files (`load`, `loadscope`,
+`loadgroup`) therefore fails that probe on purpose, and so does a serial run
+that orders the probe before the permission tests (also when `--ff` keeps
+replaying that order); `worksteal`, `each` and `-n 1` keep both files in one
+process and pass. Add a file to `_XDIST_SHARED_FILE_SCOPES` when it checks
+state that another file leaves behind.
+
+A fixture that keeps the fresh modules for the test body and also drops keys
+that the test imports lazily registers them after `yield`. Wrap the import, the
+binding checks and the `yield` in `try` and hand every new key to `monkeypatch`
+in the `finally` block, as the `gfmy` fixture in
+`tests/test_unload_keeps_registry.py` does: code after `yield` runs only when
+setup succeeded, so a plain `del sys.modules[...]` there leaves the modules of a
+failed import or binding check bound to the real Home Assistant modules for
+every later test. `tests/test_guard_sys_modules_deletion.py` reports every `del`
+on `sys.modules` and every call of `__delitem__`, `popitem` or `clear` on it in
+any file under `tests/`, with the same aliases as the import-time guard above;
+its docstring names the one allowed deleter and the forms it does not see.
 
 The same file also builds Home Assistant itself from a freshly imported
 `pytest_homeassistant_custom_component.common` instead of using the plugin's
