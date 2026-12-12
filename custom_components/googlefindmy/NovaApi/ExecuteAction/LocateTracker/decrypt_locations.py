@@ -786,16 +786,15 @@ def _decrypt_rotated_identity_key(
     Only the AES-GCM form is accepted (12-byte IV, 32-byte key, 16-byte tag:
     60 bytes). ``decrypt_eik`` would also take a 48-byte blob as unauthenticated
     AES-CBC, which "decrypts" under any key and would hand back noise as a key.
+    The 60-byte form leaves exactly 32 bytes of plaintext, so whatever opens
+    has the length of an identity key.
     """
     if len(encrypted) != EIK_GCM_TOTAL_LEN:
         return None
     try:
-        key = decrypt_aes_gcm(hashlib.sha256(previous_key).digest(), encrypted)
+        return bytes(decrypt_aes_gcm(hashlib.sha256(previous_key).digest(), encrypted))
     except (InvalidTag, ValueError):
         return None
-    if not isinstance(key, (bytes, bytearray)) or len(key) != _EIK_LEN:
-        return None
-    return bytes(key)
 
 
 def rotated_identity_keys(
@@ -828,7 +827,6 @@ def rotated_identity_keys(
         for index, (created, encrypted) in enumerate(
             _rotated_key_entries(device_registration)
         )
-        if len(encrypted) == EIK_GCM_TOTAL_LEN
     ]
     found: dict[bytes, tuple[tuple[int, int, int], bytes]] = {}
     known = list(
