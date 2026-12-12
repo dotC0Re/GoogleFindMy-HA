@@ -1282,30 +1282,90 @@ def test_anchor_changes_the_build_signature() -> None:
 
 
 @pytest.mark.asyncio
-async def test_anchor_is_dropped_when_the_identity_key_changes() -> None:
-    """Another key yields other EIDs; the learned clock says nothing about it."""
+async def test_anchor_survives_refreshes_without_its_key() -> None:
+    """The candidate keys of a device may differ from one refresh to the next.
+
+    The coordinator merges several sources, and rotated keys come from the
+    decrypt path only, so a refresh may carry other keys of the device and
+    not the one the anchor was learned under. The anchor builds no windows
+    for those keys and is there again when its key comes back.
+    """
     store = _Store()
     resolver = _new_resolver(anchor_store=store)
     resolver._clock_anchors[REGISTRY_ID] = _anchor()
 
-    item = _work_item(resolver, _identity(identity_key=OTHER_EIK))
+    without = resolver._collect_work_items(
+        [_identity(identity_key=OTHER_EIK)], now_unix=NOW
+    )
+    back = resolver._collect_work_items(
+        [_identity(identity_key=OTHER_EIK), _identity()], now_unix=NOW
+    )
+
+    assert [item.clock_anchor_epoch for item in without] == [None]
+    assert [item.clock_anchor_epoch for item in back] == [None, _anchor().epoch]
+    assert resolver._clock_anchors == {REGISTRY_ID: _anchor()}
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
+    assert store.saves == 0
+
+
+@pytest.mark.asyncio
+async def test_anchor_survives_a_pairing_date_that_flips_and_flips_back() -> None:
+    """An earlier or missing pairing date is no new provisioning.
+
+    Sources that disagree for a while hand over an older date, then none,
+    then the date the anchor was learned under again.
+    """
+    store = _Store()
+    resolver = _new_resolver(anchor_store=store)
+    resolver._clock_anchors[REGISTRY_ID] = _anchor()
+
+    epochs = [
+        _work_item(resolver, _identity(**fields)).clock_anchor_epoch
+        for fields in (
+            {"pair_date": PAIR_DATE - 30 * DAY},
+            {"pair_date": None, "secrets_creation_date": PAIR_DATE},
+            {"pair_date": PAIR_DATE},
+            {"pair_date": PAIR_DATE - DAY},
+        )
+    ]
+
+    assert epochs == [_anchor().epoch] * 4
+    assert resolver._clock_anchors == {REGISTRY_ID: _anchor()}
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
+    assert store.saves == 0
+
+
+@pytest.mark.asyncio
+async def test_anchor_is_dropped_when_the_device_is_paired_again() -> None:
+    """A later pairing date: the tracker was provisioned again, its clock restarted."""
+    store = _Store([_anchor().to_dict()])
+    resolver = _new_resolver(anchor_store=store)
+    resolver._clock_anchors[REGISTRY_ID] = _anchor()
+
+    item = _work_item(resolver, _identity(pair_date=PAIR_DATE + 30 * DAY))
+    back = _work_item(resolver, _identity())
 
     assert item.clock_anchor_epoch is None
+    assert back.clock_anchor_epoch is None
     assert resolver._clock_anchors == {}
     await resolver.hass.drain()  # type: ignore[attr-defined]
     assert store.payload == []
 
 
 @pytest.mark.asyncio
-async def test_anchor_is_dropped_when_the_pairing_date_changes() -> None:
-    """Provisioned again: the tracker's clock started anew."""
+async def test_anchor_without_a_pairing_date_is_dropped_by_a_later_pairing() -> None:
+    """Learned without a pairing date: one after the sighting means paired again."""
     store = _Store()
     resolver = _new_resolver(anchor_store=store)
-    resolver._clock_anchors[REGISTRY_ID] = _anchor()
+    resolver._clock_anchors[REGISTRY_ID] = _anchor(pair_date=None)
 
-    item = _work_item(resolver, _identity(pair_date=PAIR_DATE + 30 * DAY))
+    kept = _work_item(resolver, _identity(pair_date=PAIR_DATE))
+    assert kept.clock_anchor_epoch == _anchor().epoch
+    assert resolver.hass.pending == []  # type: ignore[attr-defined]
 
-    assert item.clock_anchor_epoch is None
+    dropped = _work_item(resolver, _identity(pair_date=_anchor().learned_at + DAY))
+
+    assert dropped.clock_anchor_epoch is None
     assert resolver._clock_anchors == {}
     await resolver.hass.drain()  # type: ignore[attr-defined]
     assert store.payload == []

@@ -2146,8 +2146,9 @@ class GoogleFindMyEIDResolver:
         # The beacon clock anchor stays. The coordinator calls this whenever
         # the identity material of a device looks different, which includes
         # the first report after a restart and a re-wrapped blob of the same
-        # key. Whether the key really changed is decided by its fingerprint
-        # in ``_valid_clock_anchor_epoch`` on the refresh that follows.
+        # key. The anchor's windows are built only for the key it was learned
+        # under (its fingerprint), and a later pairing date drops it
+        # (``_valid_clock_anchor_epoch``).
 
         if removed:
             try:
@@ -2320,16 +2321,24 @@ class GoogleFindMyEIDResolver:
         """Return the epoch of the device's clock anchor, dropping a stale one.
 
         An anchor describes the clock of one provisioning under one identity
-        key. It is dropped, and the drop persisted, when the device now
-        reports another pairing date (provisioned again, so the clock started
-        anew). A pairing date that is missing now is not a change: the anchor
-        stays.
+        key. It is dropped, and the drop persisted, only when the device now
+        reports a pairing date later than the one the anchor was learned
+        under (provisioned again, so the clock started anew), or, for an
+        anchor learned without a pairing date, later than the sighting it was
+        learned from. A missing or earlier pairing date is no such evidence:
+        the coordinator merges several sources (``IdentityOperations``) that
+        can disagree for a while, after a restart for example, so the date it
+        hands over may flip and flip back. The anchor keeps the date it was
+        learned under; nothing about it grows.
 
         A device can carry several candidate identity keys, one work item
-        each. The anchor belongs to the key it was learned under: for any
-        other key this returns ``None`` and leaves the anchor alone. Whether
-        the device has lost that key altogether is decided once all its work
-        items are known (``_drop_anchors_of_replaced_keys``).
+        each, and the set can change from one refresh to the next (rotated
+        keys that only the decrypt path supplies). The anchor belongs to the
+        key it was learned under: for any other key this returns ``None`` and
+        leaves the anchor alone, so its windows are built only for that key.
+        A refresh without that key does not drop it either; the key may come
+        back with the next one. A device that leaves the registry loses its
+        anchor (``_prune_clock_anchors``), and a later search replaces it.
 
         Runs on the event loop (``_prepare_work_item``); the window
         computation in the executor only sees the returned value.
@@ -2341,39 +2350,17 @@ class GoogleFindMyEIDResolver:
             return None
 
         pair_date = _plain_positive_int(getattr(identity, "pair_date", None))
-        if (
-            pair_date is not None
-            and anchor.pair_date is not None
-            and pair_date != anchor.pair_date
-        ):
-            self._drop_clock_anchor(identity.registry_id, reason="pairing date changed")
+        learned_under = (
+            anchor.pair_date if anchor.pair_date is not None else anchor.learned_at
+        )
+        if pair_date is not None and pair_date > learned_under:
+            self._drop_clock_anchor(
+                identity.registry_id, reason="paired again after the anchor"
+            )
             return None
         if anchor.key_fingerprint != _anchor_fingerprint(key_bytes):
             return None
         return anchor.epoch
-
-    def _drop_anchors_of_replaced_keys(self, work_items: Iterable[WorkItem]) -> None:
-        """Drop the anchors whose identity key their device no longer carries.
-
-        Another key yields other EIDs altogether, so the anchor says nothing
-        about it. Judged per device over all its work items, because one of
-        several candidate keys not matching the anchor is the normal case. A
-        device without a work item in this refresh keeps its anchor: its key
-        may not decrypt for a moment.
-        """
-        # getattr: test doubles built via ``__new__`` skip field defaults.
-        anchors: dict[str, ClockAnchor] | None = getattr(self, "_clock_anchors", None)
-        if not anchors:
-            return
-        fingerprints: dict[str, set[str]] = {}
-        for item in work_items:
-            if item.registry_id in anchors:
-                fingerprints.setdefault(item.registry_id, set()).add(
-                    _anchor_fingerprint(item.key_bytes)
-                )
-        for registry_id, carried in fingerprints.items():
-            if anchors[registry_id].key_fingerprint not in carried:
-                self._drop_clock_anchor(registry_id, reason="identity key changed")
 
     def _drop_clock_anchor(self, registry_id: str, *, reason: str) -> bool:
         """Forget the clock anchor of a device and persist that; ``True`` if one existed."""
@@ -2428,7 +2415,6 @@ class GoogleFindMyEIDResolver:
             work_item = self._prepare_work_item(identity, now_unix=now_unix)
             if work_item is not None:
                 items.append(work_item)
-        self._drop_anchors_of_replaced_keys(items)
         return items
 
     def _compute_time_windows(

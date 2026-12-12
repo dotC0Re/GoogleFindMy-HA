@@ -281,8 +281,9 @@ class ClockAnchor:
             within about one rotation period. Negative (before 1970) for a
             counter larger than the Unix time; that is a valid value.
         pair_date: The pairing date the device reported when the anchor was
-            learned, ``None`` if it reported none. A different pairing date
-            means the tracker was provisioned again, which restarts its clock.
+            learned, ``None`` if it reported none. A later pairing date means
+            the tracker was provisioned again, which restarts its clock; an
+            earlier one is no such evidence (the resolver keeps the anchor).
         key_fingerprint: One-way fingerprint (hex) of the identity key the
             match was found under. Another key yields other EIDs, so the
             anchor says nothing about it.
