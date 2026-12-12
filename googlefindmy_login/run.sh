@@ -99,10 +99,13 @@ fi
 # main.py recognises the stand-alone run by its parent folder, and entrypoint.sh
 # changes to /app/gfmy. A symlink would resolve back into custom_components.
 # Only the reading side runs as root (see section 2); the copy belongs to the
-# login user, which runs entrypoint.sh.
+# login user, which runs entrypoint.sh. As root, tar also reads files the login
+# user could not; the exclusions therefore also cover a leftover temporary file
+# of an interrupted atomic write of secrets.json (mode 0600).
 mkdir -p "${APP_DIR}"
 "${SUDO}" tar -C "${SOURCE}" --anchored \
   --exclude=./Auth/secrets.json \
+  --exclude='./Auth/.secrets.json.*.tmp' \
   --exclude=./docker-login/data \
   -cf - . | tar -C "${APP_DIR}" -xf -
 

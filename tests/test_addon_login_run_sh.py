@@ -52,7 +52,8 @@ exit "${GFMY_TEST_EXIT:-0}"
 # ``GFMY_TEST_LOCKED`` names mode 000 folders (separated by ``:``, outermost
 # first) that stand for root-owned 0700 folders the login user cannot enter
 # (BSkando/GoogleFindMy-HA#260); the stub opens them for the duration of the
-# command only, so a path is reachable through this stub and nowhere else.
+# command only, so a path is reachable through this stub and, while it runs, also
+# through any other process of the test user.
 STUB_SUDO = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GFMY_TEST_SUDO_LOG"
 if [ "$1" = cat ]; then
@@ -396,12 +397,15 @@ def test_untraversable_config_root_still_finds_and_copies_the_integration(
     script = Path(addon.recorded(".script").read_text(encoding="utf-8"))
     assert script == addon.app_dir / "docker-login" / "entrypoint.sh"
     assert (addon.app_dir / "main.py").is_file()
-    # The copy belongs to the login user, not to root: only the reading side
-    # of the tar pipe runs through sudo.
-    assert (addon.app_dir / "main.py").stat().st_uid == os.geteuid()
     calls = addon.sudo_log.read_text(encoding="utf-8").splitlines()
     assert f"test -f {addon.integration}/main.py" in calls
-    assert any(call.startswith(f"tar -C {addon.integration} ") for call in calls)
+    # Only the reading side of the tar pipe runs through sudo, so the copy
+    # belongs to the login user. The stub never changes the user, which is
+    # why the sudo log is the evidence, not the owner of the copied files.
+    tar_calls = [call for call in calls if call.startswith("tar ")]
+    assert len(tar_calls) == 1, tar_calls
+    assert tar_calls[0].startswith(f"tar -C {addon.integration} ")
+    assert tar_calls[0].endswith(" -cf - ."), tar_calls
 
 
 def test_missing_integration_stops_without_writing(addon: AddonFixture) -> None:
@@ -436,9 +440,14 @@ def test_start_novnc_is_installed_executable(addon: AddonFixture) -> None:
 
 
 def test_copy_skips_credentials(addon: AddonFixture) -> None:
+    # A leftover of an interrupted atomic write of secrets.json (main.py,
+    # _atomic_write_json): tar reads as root and would copy it otherwise.
+    leftover = addon.integration / "Auth" / ".secrets.json.k3x9q.tmp"
+    leftover.write_text('{"z": 3}\n', encoding="utf-8")
     result = addon.run()
     assert result.returncode == 0, result.stderr
     assert not (addon.app_dir / "Auth" / "secrets.json").exists()
+    assert not (addon.app_dir / "Auth" / leftover.name).exists()
     assert not (addon.app_dir / "docker-login" / "data").exists()
     assert (addon.app_dir / "Auth" / "token_cache.py").is_file()
 
