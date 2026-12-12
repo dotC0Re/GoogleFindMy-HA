@@ -664,6 +664,11 @@ CONFIG_SCHEMA: vol.Schema = getattr(
 
 _LOGGER = logging.getLogger(__name__)
 
+# ``homeassistant.config_entries.SOURCE_IGNORE``: the source of an entry the
+# user ignored in the discovery list. Restated because the test doubles of
+# ``homeassistant.config_entries`` do not all carry it.
+_CONFIG_ENTRY_SOURCE_IGNORE: Final = "ignore"
+
 # Options the legacy migration in ``async_setup_entry`` carries over: the
 # user's settings and the schema version, nothing else.
 _LEGACY_MIGRATION_KEPT_OPTIONS: Final[frozenset[str]] = frozenset(
@@ -11341,9 +11346,14 @@ async def async_remove_entry(hass: HomeAssistant, entry: MyConfigEntry) -> None:
 
     # The clock search issues and stores are kept per domain, not per entry:
     # they go with the last entry. The entry being removed may still be
-    # listed here, so it is left out by id.
+    # listed here, so it is left out by id. An ignored entry is listed too
+    # but holds no devices, so it keeps nothing. It is filtered here by its
+    # source (``homeassistant.config_entries.SOURCE_IGNORE``), the test
+    # ``include_ignore=False`` applies, so that callers and test doubles of
+    # ``async_entries`` without that keyword keep working.
     if not any(
         other.entry_id != entry.entry_id
+        and getattr(other, "source", None) != _CONFIG_ENTRY_SOURCE_IGNORE
         for other in hass.config_entries.async_entries(DOMAIN)
     ):
         await async_remove_clock_search_data(hass)

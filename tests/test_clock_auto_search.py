@@ -1388,6 +1388,63 @@ async def test_a_result_does_not_close_an_event_raised_during_the_search(
     assert replaced.state == STATE_PENDING
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("other_source", "other_disabled", "removed"),
+    [
+        pytest.param(None, None, True, id="last entry"),
+        pytest.param("ignore", None, True, id="an ignored entry remains"),
+        pytest.param("user", None, False, id="another entry remains"),
+        pytest.param("user", "user", False, id="a disabled entry remains"),
+    ],
+)
+async def test_the_removal_of_an_entry_keeps_the_data_for_remaining_entries(
+    monkeypatch: pytest.MonkeyPatch,
+    issue_registry_capture: Any,
+    other_source: str | None,
+    other_disabled: str | None,
+    removed: bool,
+) -> None:
+    """``async_remove_entry`` removes the clock search data with the last entry.
+
+    An ignored entry of the domain holds no devices and does not count.
+    """
+    import custom_components.googlefindmy as integration  # noqa: PLC0415
+
+    calls: list[Any] = []
+
+    async def _remove_data(hass: Any) -> None:
+        calls.append(hass)
+
+    async def _no_fcm_release(_hass: Any, _entry: Any = None) -> None:
+        return None
+
+    monkeypatch.setattr(integration, "async_remove_clock_search_data", _remove_data)
+    monkeypatch.setattr(integration, "_async_release_shared_fcm", _no_fcm_release)
+    monkeypatch.setattr(integration, "_unregister_instance", lambda _entry_id: None)
+
+    entry = make_config_entry(entry_id="entry-remove", title="Removed")
+    entries = [entry]
+    if other_source is not None:
+        entries.append(
+            make_config_entry(
+                entry_id="entry-other", source=other_source, disabled_by=other_disabled
+            )
+        )
+    hass = SimpleNamespace(
+        data={DOMAIN: {"entries": {}, "device_owner_index": {}}},
+        config_entries=SimpleNamespace(
+            async_entries=lambda domain=None: (
+                list(entries) if domain in (None, DOMAIN) else []
+            )
+        ),
+    )
+
+    await integration.async_remove_entry(hass, entry)
+
+    assert calls == ([hass] if removed else [])
+
+
 # --- A running search ends with its event ----------------------------------------
 
 
