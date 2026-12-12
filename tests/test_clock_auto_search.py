@@ -21,6 +21,8 @@ from custom_components.googlefindmy.clock_auto_search import (
     AUTO_SEARCH_SHORT_BUDGET_S,
     AUTO_SEARCH_TIME_BUDGET_S,
     AUTO_SEARCH_WAIT_LIMIT_S,
+    RETRY_NOT_LOADED,
+    RETRY_REQUESTED,
     STATE_NOT_FOUND,
     STATE_PENDING,
     TRIGGER_PAIR_DATE,
@@ -869,6 +871,61 @@ async def test_switching_off_drops_an_open_event(harness: _Harness) -> None:
 
 
 @pytest.mark.asyncio
+async def test_switching_off_drops_a_failed_event_with_its_issue(
+    harness: _Harness,
+) -> None:
+    failed_at = await harness.not_found()
+    assert set(harness.issues) == {ISSUE_ID}
+    harness.options[OPT_AUTOMATIC_CLOCK_SEARCH] = False
+    await harness.tick(failed_at + 60)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.issues == {}
+    assert _Store.payload["devices"][DEVICE]["event"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_says_so_when_the_search_is_switched_off(
+    harness: _Harness,
+) -> None:
+    await harness.not_found()
+    # Switched off between two looks: the issue is still there.
+    harness.options[OPT_AUTOMATIC_CLOCK_SEARCH] = False
+    assert set(harness.issues) == {ISSUE_ID}
+
+    done = await harness.flow().async_step_confirm({})
+    assert done["type"] == "abort" and done["reason"] == "automatic_search_off"
+    assert harness.issues == {}
+    assert harness.search.event_for(DEVICE) is None
+    assert _Store.payload["devices"][DEVICE]["event"] is None
+    assert len(harness.resolver.calls) == 1
+    # Asked once more: nothing is left to repair.
+    retry = await harness.search.async_request_retry(DEVICE)
+    assert retry == clock_auto_search.RETRY_NOTHING_TO_REPAIR
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_keeps_the_issue_before_the_state_is_loaded(
+    harness: _Harness,
+) -> None:
+    # Not started yet: the stored events are not known.
+    assert await harness.search.async_request_retry(DEVICE) == RETRY_NOT_LOADED
+    done = await harness.flow().async_step_confirm({})
+    assert done["type"] == "abort" and done["reason"] == "integration_not_loaded"
+    assert harness.resolver.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_fix_flow_keeps_the_issue_after_a_stop(harness: _Harness) -> None:
+    await harness.not_found()
+    harness.search.stop()
+    done = await harness.flow().async_step_confirm({})
+    assert done["type"] == "abort" and done["reason"] == "integration_not_loaded"
+    event = harness.search.event_for(DEVICE)
+    assert event is not None and event.state == STATE_NOT_FOUND
+    assert len(harness.resolver.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_on_is_the_default_and_an_unknown_entry_is_off(
     harness: _Harness,
 ) -> None:
@@ -1051,7 +1108,8 @@ async def test_a_requested_search_waits_for_targets_and_falls_back(
     failed_at = await harness.not_found()
     harness.resolver.targets = 0
     requested_at = failed_at + 600
-    assert await harness.search.async_request_retry(DEVICE, now=requested_at) is True
+    retry = await harness.search.async_request_retry(DEVICE, now=requested_at)
+    assert retry == RETRY_REQUESTED
 
     event = harness.search.event_for(DEVICE)
     assert event is not None
@@ -1061,7 +1119,8 @@ async def test_a_requested_search_waits_for_targets_and_falls_back(
         requested_at,
     )
     # A second request while it waits changes nothing.
-    assert await harness.search.async_request_retry(DEVICE, now=requested_at + 60)
+    retry = await harness.search.async_request_retry(DEVICE, now=requested_at + 60)
+    assert retry == RETRY_REQUESTED
     assert event.created == requested_at
     assert len(harness.resolver.calls) == 1
 
@@ -1176,6 +1235,7 @@ async def test_the_issue_texts_exist_in_english_and_german() -> None:
             assert set(flow["abort"]) == {
                 "search_requested",
                 "integration_not_loaded",
+                "automatic_search_off",
             }
     english = json.loads((base / "strings.json").read_text(encoding="utf-8"))
     german = json.loads((base / "translations/de.json").read_text(encoding="utf-8"))
@@ -1335,7 +1395,8 @@ async def _requested_full_search(harness: _Harness) -> tuple[int, asyncio.Task[A
     """Let the short search fail, request the full one and hold it running."""
     failed_at = await harness.not_found()
     harness.resolver.gate = asyncio.Event()
-    assert await harness.search.async_request_retry(DEVICE, now=failed_at + 60)
+    retry = await harness.search.async_request_retry(DEVICE, now=failed_at + 60)
+    assert retry == RETRY_REQUESTED
     await asyncio.sleep(0)
     task = harness.search.search_task
     assert task is not None

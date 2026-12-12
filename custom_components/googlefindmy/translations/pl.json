@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "Automatyczne wyszukiwanie zegara beacona jest wyłączone dla tego konta, więc nie zażądano wyszukiwania, a ta naprawa została zamknięta. Akcja googlefindmy.recover_beacon_clock nadal wyszukuje na żądanie."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "Zażądano pełnego wyszukiwania. Rozpocznie się, gdy tylko w pobliżu zostanie usłyszane ogłoszenie niepasujące do żadnego urządzenia, i będzie na nie czekać najwyżej 48 godzin. Ta naprawa pozostaje otwarta, dopóki zegar nie zostanie znaleziony.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "Automatyczne wyszukiwanie zegara beacona jest wyłączone dla tego konta, więc nie zażądano wyszukiwania, a ta naprawa została zamknięta. Akcja googlefindmy.recover_beacon_clock nadal wyszukuje na żądanie."
         }
       }
     },

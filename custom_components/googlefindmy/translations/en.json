@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "The full search was requested. It starts as soon as an advertisement that matches no device is heard close by and waits for one for at most 48 hours. This repair stays open until the clock is found.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "The automatic beacon clock search is switched off for this account, so no search was requested and this repair was closed. The action googlefindmy.recover_beacon_clock still searches on request."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "The full search was requested. It starts as soon as an advertisement that matches no device is heard close by and waits for one for at most 48 hours. This repair stays open until the clock is found.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "The automatic beacon clock search is switched off for this account, so no search was requested and this repair was closed. The action googlefindmy.recover_beacon_clock still searches on request."
         }
       }
     },

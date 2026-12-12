@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "De volledige zoekactie is aangevraagd. Ze begint zodra er in de buurt een advertentie wordt gehoord die bij geen enkel apparaat past en wacht daar maximaal 48 uur op. Deze reparatie blijft open totdat de klok is gevonden.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "Het automatisch zoeken naar de beaconklok is voor dit account uitgeschakeld, dus er is geen zoekactie aangevraagd en deze reparatie is gesloten. De actie googlefindmy.recover_beacon_clock zoekt nog steeds op verzoek."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "De volledige zoekactie is aangevraagd. Ze begint zodra er in de buurt een advertentie wordt gehoord die bij geen enkel apparaat past en wacht daar maximaal 48 uur op. Deze reparatie blijft open totdat de klok is gevonden.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "Het automatisch zoeken naar de beaconklok is voor dit account uitgeschakeld, dus er is geen zoekactie aangevraagd en deze reparatie is gesloten. De actie googlefindmy.recover_beacon_clock zoekt nog steeds op verzoek."
         }
       }
     },

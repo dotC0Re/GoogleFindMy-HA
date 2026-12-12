@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "Se ha solicitado la búsqueda completa. Comienza en cuanto se oye cerca un anuncio que no coincide con ningún dispositivo y espera uno como máximo 48 horas. Esta reparación permanece abierta hasta que se encuentre el reloj.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "La búsqueda automática del reloj de baliza está desactivada para esta cuenta, así que no se ha solicitado ninguna búsqueda y esta reparación se ha cerrado. La acción googlefindmy.recover_beacon_clock sigue buscando cuando se solicita."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "Se ha solicitado la búsqueda completa. Comienza en cuanto se oye cerca un anuncio que no coincide con ningún dispositivo y espera uno como máximo 48 horas. Esta reparación permanece abierta hasta que se encuentre el reloj.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "La búsqueda automática del reloj de baliza está desactivada para esta cuenta, así que no se ha solicitado ninguna búsqueda y esta reparación se ha cerrado. La acción googlefindmy.recover_beacon_clock sigue buscando cuando se solicita."
         }
       }
     },

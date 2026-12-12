@@ -186,6 +186,13 @@ OUTCOME_DEFERRED: Final = "deferred"
 
 # A requested search that could not run in time: back to "not found".
 _REASON_RETRY_EXPIRED: Final = "requested search waited too long"
+_REASON_SWITCHED_OFF: Final = "switched off for the config entry"
+
+# What ``async_request_retry`` did, for the fix flow of the repair issue.
+RETRY_REQUESTED: Final = "requested"
+RETRY_NOTHING_TO_REPAIR: Final = "nothing_to_repair"
+RETRY_SWITCHED_OFF: Final = "switched_off"
+RETRY_NOT_LOADED: Final = "not_loaded"
 
 
 class _Sighting(Protocol):
@@ -642,16 +649,28 @@ class BeaconClockAutoSearch:
                 # The requested search could not run: as before the request.
                 event.state = STATE_NOT_FOUND
                 event.retry = False
+                _LOGGER.debug(
+                    "Automatic clock search: request for device %s lapsed (%s)",
+                    registry_id,
+                    reason,
+                )
             else:
-                record.event = None
-                self._clear_issue(registry_id)
-                self._cancel_search_of(registry_id)
-            _LOGGER.debug(
-                "Automatic clock search: event of device %s dropped (%s)",
-                registry_id,
-                reason,
-            )
+                self._drop_event(registry_id, reason)
         return changed
+
+    def _drop_event(self, registry_id: str, reason: str) -> None:
+        """Drop a device's event with its repair issue and its running search."""
+        record = self._records.get(registry_id)
+        if record is None or record.event is None:
+            return
+        record.event = None
+        self._clear_issue(registry_id)
+        self._cancel_search_of(registry_id)
+        _LOGGER.debug(
+            "Automatic clock search: event of device %s dropped (%s)",
+            registry_id,
+            reason,
+        )
 
     def _settle_reason(
         self,
@@ -662,10 +681,11 @@ class BeaconClockAutoSearch:
     ) -> str | None:
         """Return why an event is over, ``None`` if it stands as it is.
 
-        A failed event stands until the device is matched; a pending one
-        also ends when it waited too long (``_wait_over``) or was switched
-        off. Either ends when the device turns out to send no FMDN frames
-        (``_advertises_fmdn``).
+        Any event ends when the device is matched, turns out to send no FMDN
+        frames (``_advertises_fmdn``) or its config entry switches the
+        automatic search off; a failed one with its repair issue, whose fix
+        flow would otherwise request a search that never starts. A pending
+        event also ends when it waited too long (``_wait_over``).
         """
         sighting = self._resolver.last_confirmed_sighting(registry_id)
         since = event.pair_date if event.pair_date is not None else event.created
@@ -674,18 +694,15 @@ class BeaconClockAutoSearch:
         device_identities = identities.get(registry_id)
         if device_identities and not self._advertises_fmdn(device_identities[0]):
             return "the device sends no FMDN frames"
+        if device_identities and not self._entry_enabled(
+            getattr(device_identities[0], "config_entry_id", None)
+        ):
+            return _REASON_SWITCHED_OFF
         if event.state != STATE_PENDING:
             return None
         # A search that runs for the event is not cut off by the wait limit:
         # the limit is for an event that cannot start.
-        waited = None if self._searching(event) else _wait_over(event, now_s)
-        if waited is not None:
-            return waited
-        if device_identities and not self._entry_enabled(
-            getattr(device_identities[0], "config_entry_id", None)
-        ):
-            return "switched off for the config entry"
-        return None
+        return None if self._searching(event) else _wait_over(event, now_s)
 
     def _start_next_search(
         self, identities: Mapping[str, Sequence[DeviceIdentity]], now_s: int
@@ -966,7 +983,7 @@ class BeaconClockAutoSearch:
 
     async def async_request_retry(
         self, registry_id: str, *, now: float | None = None
-    ) -> bool:
+    ) -> str:
         """Request the full search for a device whose clock was not found.
 
         Called by the fix flow of the repair issue, after the user placed the
@@ -980,13 +997,26 @@ class BeaconClockAutoSearch:
             now: Wall-clock time, for tests; the current time otherwise.
 
         Returns:
-            ``True`` if a search is requested now or was already; ``False``
-            if the device has no failed event, so that nothing is left to
-            repair.
+            ``RETRY_REQUESTED`` if a search is requested now or was already;
+            ``RETRY_NOT_LOADED`` before the stored state is loaded or after
+            ``stop``, when nothing can be requested and nothing is known;
+            ``RETRY_SWITCHED_OFF`` if the device's config entry switches the
+            automatic search off, so that no search would start (the event
+            and its issue are dropped); ``RETRY_NOTHING_TO_REPAIR`` if the
+            device has no failed event (any more).
         """
+        if self._stopped or not self._loaded:
+            return RETRY_NOT_LOADED
         event = self.event_for(registry_id)
         if event is None:
-            return False
+            return RETRY_NOTHING_TO_REPAIR
+        device_identities = self._resolver.clock_search_identities().get(registry_id)
+        if device_identities and not self._entry_enabled(
+            getattr(device_identities[0], "config_entry_id", None)
+        ):
+            self._drop_event(registry_id, _REASON_SWITCHED_OFF)
+            await self._async_save()
+            return RETRY_SWITCHED_OFF
         if event.state == STATE_NOT_FOUND:
             event.state = STATE_PENDING
             event.retry = True
@@ -997,8 +1027,15 @@ class BeaconClockAutoSearch:
                 "Automatic clock search: one more search requested for device %s",
                 registry_id,
             )
+        # Returns at once if ``stop`` ran meanwhile.
         await self.async_tick(now=now)
-        return True
+        if self._stopped:
+            return RETRY_NOT_LOADED
+        # The look may have settled the event: matched meanwhile, or a device
+        # that sends no FMDN frames.
+        if self.event_for(registry_id) is None:
+            return RETRY_NOTHING_TO_REPAIR
+        return RETRY_REQUESTED
 
     def _raise_issue(self, registry_id: str, *, full: bool = False) -> None:
         """Create the repair issue of a device whose clock was not found.

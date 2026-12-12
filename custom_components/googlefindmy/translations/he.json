@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "החיפוש המלא התבקש. הוא מתחיל ברגע שיישמע בקרבת מקום שידור שאינו תואם לאף מכשיר, וממתין לו לכל היותר 48 שעות. תיקון זה נשאר פתוח עד שהשעון יימצא.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "החיפוש האוטומטי של שעון הביקון מושבת עבור חשבון זה, ולכן לא התבקש חיפוש ותיקון זה נסגר. הפעולה googlefindmy.recover_beacon_clock עדיין מחפשת לפי בקשה."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "החיפוש המלא התבקש. הוא מתחיל ברגע שיישמע בקרבת מקום שידור שאינו תואם לאף מכשיר, וממתין לו לכל היותר 48 שעות. תיקון זה נשאר פתוח עד שהשעון יימצא.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "החיפוש האוטומטי של שעון הביקון מושבת עבור חשבון זה, ולכן לא התבקש חיפוש ותיקון זה נסגר. הפעולה googlefindmy.recover_beacon_clock עדיין מחפשת לפי בקשה."
         }
       }
     },

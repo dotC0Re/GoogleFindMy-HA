@@ -1071,7 +1071,8 @@
         },
         "abort": {
           "search_requested": "La recherche complète a été demandée. Elle démarre dès qu'une annonce ne correspondant à aucun appareil est entendue à proximité et en attend une pendant 48 heures au maximum. Cette réparation reste ouverte jusqu'à ce que l'horloge soit trouvée.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "La recherche automatique de l'horloge de balise est désactivée pour ce compte ; aucune recherche n'a donc été demandée et cette réparation a été fermée. L'action googlefindmy.recover_beacon_clock effectue toujours une recherche sur demande."
         }
       }
     },
@@ -1086,7 +1087,8 @@
         },
         "abort": {
           "search_requested": "La recherche complète a été demandée. Elle démarre dès qu'une annonce ne correspondant à aucun appareil est entendue à proximité et en attend une pendant 48 heures au maximum. Cette réparation reste ouverte jusqu'à ce que l'horloge soit trouvée.",
-          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again."
+          "integration_not_loaded": "The integration is not loaded, so no search can be requested. Load it and try again.",
+          "automatic_search_off": "La recherche automatique de l'horloge de balise est désactivée pour ce compte ; aucune recherche n'a donc été demandée et cette réparation a été fermée. L'action googlefindmy.recover_beacon_clock effectue toujours une recherche sur demande."
         }
       }
     },
