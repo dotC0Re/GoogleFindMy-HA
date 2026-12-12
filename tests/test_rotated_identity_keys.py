@@ -4,15 +4,18 @@
 A tracker whose identity key Google rotated keeps the key from pairing in
 ``encryptedUserSecrets`` and lists the new key in ``keyRotationInformation``,
 encrypted under SHA-256 of the key before it (the scheme leonboe1/Spot
-implements). The decrypt path follows that chain and tries the rotated keys
-after the key from pairing; the key check reports whether the stored derived
-keys belong to a rotated key. All key bytes here are arbitrary test values.
+implements). The decrypt path follows that chain and puts the newest rotated
+key in front of the key from pairing unless the stored derived keys
+contradict it; the key check reports whether the stored derived keys belong
+to a rotated key. All key bytes here are arbitrary test values.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -38,6 +41,7 @@ ROTATED_KEY = bytes(range(64, 96))
 SECOND_ROTATED_KEY = bytes(range(128, 160))
 UNRELATED_KEY = b"\x5a" * 32
 CANONICAL_ID = "account:device-1"
+DEVICE_NAME = "a test tracker"
 _LATITUDE_E7 = 491_234_567
 
 # 2026-12-05 and 2026-12-07 00:00:00 UTC.
@@ -209,14 +213,36 @@ def test_the_chain_starts_from_whichever_candidate_opens_it() -> None:
 # --- the decrypt path ---
 
 
-def _update_with_own_report(key: bytes, *, rotation: bytes | None) -> Any:
-    """Build a DeviceUpdate with one own report sealed with ``key``."""
+def _update_with_own_report(
+    key: bytes | None,
+    *,
+    rotation: bytes | None,
+    derived_from: bytes | None = None,
+) -> Any:
+    """Build a DeviceUpdate with one own report sealed with ``key``.
+
+    ``key=None`` leaves the response without a report, as a sound action
+    acknowledgement or a metadata-only push carries none. ``derived_from``
+    stores the derived keys of that identity key in the registration.
+    """
     update = DeviceUpdate_pb2.DeviceUpdate()
+    update.deviceMetadata.userDefinedDeviceName = DEVICE_NAME
+    update.deviceMetadata.identifierInformation.canonicIds.canonicId.add().id = (
+        "device-1"
+    )
     registration = update.deviceMetadata.information.deviceRegistration
     # 32 bytes: the 60-byte early unwrap of the paired key stays out of the run.
     registration.encryptedUserSecrets.encryptedIdentityKey = b"\x11" * 32
     if rotation is not None:
         registration.keyRotationInformation = rotation
+    if derived_from is not None:
+        registration.recoveryKey = calculate_truncated_sha256(derived_from, 0x01)
+        registration.ringKey = calculate_truncated_sha256(derived_from, 0x02)
+        registration.unwantedTrackingKey = calculate_truncated_sha256(
+            derived_from, 0x03
+        )
+    if key is None:
+        return update
     reports = update.deviceMetadata.information.locationInformation.reports
     recent = reports.recentLocationAndNetworkLocations
     recent.recentLocationTimestamp.seconds = 1_700_000_000
@@ -252,6 +278,12 @@ def _patch_paired_key(monkeypatch: pytest.MonkeyPatch) -> list[bytes]:
     return tried
 
 
+async def _decrypt(update: Any) -> list[dict[str, Any]]:
+    return await decrypt_locations.async_decrypt_location_response_locations(
+        update, cache=object()
+    )
+
+
 @pytest.mark.asyncio
 async def test_an_own_report_sealed_with_the_rotated_key_is_decrypted(
     monkeypatch: pytest.MonkeyPatch,
@@ -259,34 +291,113 @@ async def test_an_own_report_sealed_with_the_rotated_key_is_decrypted(
     tried = _patch_paired_key(monkeypatch)
     rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
 
-    result = await decrypt_locations.async_decrypt_location_response_locations(
-        _update_with_own_report(ROTATED_KEY, rotation=rotation), cache=object()
-    )
+    result = await _decrypt(_update_with_own_report(ROTATED_KEY, rotation=rotation))
 
-    # The paired key is tried first, the rotated key after it.
-    assert tried == [PAIRED_KEY, ROTATED_KEY]
+    # The newest rotated key leads, so it opens the report at once.
+    assert tried == [ROTATED_KEY]
     assert len(result) == 1
     assert result[0]["latitude"] == pytest.approx(_LATITUDE_E7 / 1e7)
-    # The key that opened the report becomes the identity key, and both
-    # reach the candidates the Bluetooth matching derives EIDs from.
+    # Both reach the candidates the Bluetooth matching derives EIDs from.
     assert result[0]["identity_key"] == ROTATED_KEY
-    assert set(result[0]["identity_key_candidates"]) == {PAIRED_KEY, ROTATED_KEY}
+    assert result[0]["identity_key_candidates"] == [ROTATED_KEY, PAIRED_KEY]
 
 
 @pytest.mark.asyncio
-async def test_the_paired_key_stays_first_when_it_still_works(
+async def test_a_response_without_a_report_names_the_same_identity_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The identity key must not flip between responses of one device.
+
+    The coordinator treats every change of ``identity_key`` as a new identity
+    (resolver refresh, offset reset), so a sound action acknowledgement or a
+    metadata-only response has to name the key a report response names.
+    """
+    _patch_paired_key(monkeypatch)
+    rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
+
+    with_report = await _decrypt(
+        _update_with_own_report(ROTATED_KEY, rotation=rotation)
+    )
+    (without_report,) = await _decrypt(_update_with_own_report(None, rotation=rotation))
+
+    assert without_report["metadata_only"] is True
+    assert without_report["identity_key"] == with_report[0]["identity_key"]
+    assert without_report["identity_key"] == ROTATED_KEY
+    assert without_report["identity_key_candidates"] == [ROTATED_KEY, PAIRED_KEY]
+
+
+@pytest.mark.asyncio
+async def test_stored_derived_keys_of_the_paired_key_keep_it_first(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     tried = _patch_paired_key(monkeypatch)
     rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
 
-    result = await decrypt_locations.async_decrypt_location_response_locations(
-        _update_with_own_report(PAIRED_KEY, rotation=rotation), cache=object()
+    result = await _decrypt(
+        _update_with_own_report(PAIRED_KEY, rotation=rotation, derived_from=PAIRED_KEY)
+    )
+    (without_report,) = await _decrypt(
+        _update_with_own_report(None, rotation=rotation, derived_from=PAIRED_KEY)
     )
 
     assert tried == [PAIRED_KEY]
     assert result[0]["identity_key"] == PAIRED_KEY
     assert result[0]["identity_key_candidates"] == [PAIRED_KEY, ROTATED_KEY]
+    assert without_report["identity_key"] == PAIRED_KEY
+
+
+@pytest.mark.asyncio
+async def test_stored_derived_keys_of_the_rotated_key_put_it_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tried = _patch_paired_key(monkeypatch)
+    rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
+
+    result = await _decrypt(
+        _update_with_own_report(
+            ROTATED_KEY, rotation=rotation, derived_from=ROTATED_KEY
+        )
+    )
+
+    assert tried == [ROTATED_KEY]
+    assert result[0]["identity_key_candidates"] == [ROTATED_KEY, PAIRED_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_tracker_still_on_the_paired_key_keeps_decrypting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without stored derived keys nothing contradicts the rotated key.
+
+    The paired key stays a candidate, so a report sealed with it still opens,
+    one attempt later.
+    """
+    tried = _patch_paired_key(monkeypatch)
+    rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
+
+    result = await _decrypt(_update_with_own_report(PAIRED_KEY, rotation=rotation))
+
+    assert tried == [ROTATED_KEY, PAIRED_KEY]
+    assert result[0]["identity_key"] == PAIRED_KEY
+
+
+@pytest.mark.asyncio
+async def test_only_the_newest_of_several_rotated_keys_leads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_paired_key(monkeypatch)
+    rotation = _rotation(
+        (_wrap(SECOND_ROTATED_KEY, ROTATED_KEY), DAY_THREE),
+        (_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE),
+    )
+
+    (result,) = await _decrypt(_update_with_own_report(None, rotation=rotation))
+
+    assert result["identity_key_candidates"] == [
+        SECOND_ROTATED_KEY,
+        PAIRED_KEY,
+        ROTATED_KEY,
+    ]
 
 
 @pytest.mark.asyncio
@@ -297,11 +408,51 @@ async def test_a_rotation_that_does_not_decrypt_changes_nothing(
     rotation = _rotation((_wrap(ROTATED_KEY, UNRELATED_KEY), DAY_ONE))
 
     with pytest.raises(decrypt_locations.OwnReportIdentityMismatchError):
-        await decrypt_locations.async_decrypt_location_response_locations(
-            _update_with_own_report(ROTATED_KEY, rotation=rotation), cache=object()
-        )
+        await _decrypt(_update_with_own_report(ROTATED_KEY, rotation=rotation))
 
     assert tried == [PAIRED_KEY]
+
+
+@pytest.mark.asyncio
+async def test_the_chain_runs_in_a_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_paired_key(monkeypatch)
+    threads: list[threading.Thread] = []
+    real = decrypt_locations.rotated_identity_keys
+
+    def spy(*args: Any) -> dict[bytes, bytes]:
+        threads.append(threading.current_thread())
+        return real(*args)
+
+    monkeypatch.setattr(decrypt_locations, "rotated_identity_keys", spy)
+    rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
+
+    await _decrypt(_update_with_own_report(ROTATED_KEY, rotation=rotation))
+
+    assert len(threads) == 1
+    assert threads[0] is not threading.main_thread()
+
+
+@pytest.mark.asyncio
+async def test_the_debug_record_names_the_device_and_no_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _patch_paired_key(monkeypatch)
+    rotation = _rotation((_wrap(ROTATED_KEY, PAIRED_KEY), DAY_ONE))
+
+    with caplog.at_level(logging.DEBUG, logger=decrypt_locations.__name__):
+        await _decrypt(_update_with_own_report(ROTATED_KEY, rotation=rotation))
+
+    (record,) = [
+        r for r in caplog.records if "rotated identity key candidate" in r.message
+    ]
+    assert record.levelno == logging.DEBUG
+    assert DEVICE_NAME in record.message
+    assert "newest first: True" in record.message
+    for value in (PAIRED_KEY, ROTATED_KEY):
+        assert value.hex() not in caplog.text
+        assert repr(value) not in caplog.text
 
 
 @pytest.mark.asyncio
