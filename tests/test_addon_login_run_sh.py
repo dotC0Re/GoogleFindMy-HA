@@ -406,6 +406,8 @@ def test_untraversable_config_root_still_finds_and_copies_the_integration(
     assert len(tar_calls) == 1, tar_calls
     assert tar_calls[0].startswith(f"tar -C {addon.integration} ")
     assert tar_calls[0].endswith(" -cf - ."), tar_calls
+    # Also an extracting tar behind a wrapper (sudo env tar, sudo sh -c).
+    assert not any(" -xf" in call for call in calls), calls
 
 
 def test_missing_integration_stops_without_writing(addon: AddonFixture) -> None:
@@ -444,6 +446,7 @@ def test_copy_skips_credentials(addon: AddonFixture) -> None:
     # _atomic_write_json): tar reads as root and would copy it otherwise.
     leftover = addon.integration / "Auth" / ".secrets.json.k3x9q.tmp"
     leftover.write_text('{"z": 3}\n', encoding="utf-8")
+    leftover.chmod(0o600)  # as tempfile.mkstemp creates it
     result = addon.run()
     assert result.returncode == 0, result.stderr
     assert not (addon.app_dir / "Auth" / "secrets.json").exists()
