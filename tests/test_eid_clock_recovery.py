@@ -880,6 +880,45 @@ def test_buffer_drops_entries_by_age_when_read() -> None:
     assert len(buffer) == 1
 
 
+def test_buffer_drops_aged_entries_while_it_is_written() -> None:
+    """A buffer that is only written keeps nothing past the age limit for long.
+
+    Age is measured against the newest sighting; the sweep on write runs at
+    most once a minute, so an entry may outlive the limit by that much.
+    """
+    buffer = HeardEidBuffer(max_age=600.0)
+    buffer.note(_legacy(1), 1_000.0)
+    buffer.note(_legacy(2), 1_500.0)
+    assert len(buffer) == 2
+
+    buffer.note(_legacy(3), 1_700.0)
+
+    assert len(buffer) == 2
+    assert set(buffer.targets(1_700.0)) == {_legacy(2), _legacy(3)}
+
+
+def test_buffer_does_not_keep_a_sighting_that_arrives_aged() -> None:
+    """A replayed sighting older than the limit is no target to begin with."""
+    buffer = HeardEidBuffer(max_age=600.0)
+    buffer.note(_legacy(1), 2_000.0)
+
+    buffer.note(_legacy(2), 1_000.0)
+    buffer.note(_legacy(1), 1_000.0, rssi=-30)
+
+    assert buffer.targets(2_000.0) == {_legacy(1): HeardEid(2_000.0)}
+
+
+def test_buffer_starts_over_after_clear() -> None:
+    """After ``clear`` the age is measured from the sightings that follow."""
+    buffer = HeardEidBuffer(max_age=600.0)
+    buffer.note(_legacy(1), 5_000.0)
+    buffer.clear()
+
+    buffer.note(_legacy(2), 1_000.0)
+
+    assert set(buffer.targets(1_000.0)) == {_legacy(2)}
+
+
 def test_buffer_snapshot_is_independent() -> None:
     """A search works on a copy; later sightings do not reach it."""
     buffer = HeardEidBuffer()

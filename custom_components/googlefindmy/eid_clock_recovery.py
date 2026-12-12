@@ -84,6 +84,11 @@ UNRESOLVED_MAX_ENTRIES: Final = 512
 # rotation is still a target shortly after the next one.
 UNRESOLVED_MAX_AGE_S: Final = 45 * 60
 
+# How often recording a sighting also sweeps out aged entries, in seconds of
+# the sightings' own clock. Reading the buffer always sweeps; this bounds how
+# long an aged entry stays in memory while the buffer is only written.
+_PRUNE_EVERY_S: Final = 60.0
+
 # How far past the expected counter a search reaches unless the caller asks
 # for another reach. A clock that started at provisioning cannot run ahead of
 # the pairing date by more than its drift. A clock that kept counting across
@@ -187,11 +192,15 @@ class HeardEidBuffer:
 
     Maps each EID to a :class:`HeardEid`. Entries leave by age
     (:data:`UNRESOLVED_MAX_AGE_S`) or, when the buffer is full, oldest
-    sighting first. The buffer is written on the event loop only; a search
+    sighting first. Age is swept on every read and, while sightings keep
+    arriving, at least every :data:`_PRUNE_EVERY_S` on write, measured
+    against the newest sighting; the buffer has no timer of its own, so
+    without new sightings an aged entry stays until the next read or
+    :meth:`clear`. The buffer is written on the event loop only; a search
     receives a snapshot (:meth:`targets`), never the buffer itself.
     """
 
-    __slots__ = ("_entries", "_max_age", "_max_entries")
+    __slots__ = ("_entries", "_max_age", "_max_entries", "_newest", "_next_prune")
 
     def __init__(
         self,
@@ -203,6 +212,9 @@ class HeardEidBuffer:
         self._entries: OrderedDict[bytes, HeardEid] = OrderedDict()
         self._max_entries = max_entries
         self._max_age = max_age
+        # The newest sighting time noted, and when the next write sweeps.
+        self._newest: float | None = None
+        self._next_prune: float | None = None
 
     def note(
         self,
@@ -217,8 +229,9 @@ class HeardEidBuffer:
 
         Sightings do not arrive in order (Home Assistant replays its
         advertisement history), so an older sighting never replaces what a
-        newer one recorded; it can still raise the strongest signal. Only the
-        two EID lengths the protocol knows are kept.
+        newer one recorded; it can still raise the strongest signal. One
+        older than the age limit, counted from the newest sighting noted, is
+        not kept at all. Only the two EID lengths the protocol knows are kept.
         """
         if len(eid) not in (LEGACY_EID_LENGTH, MODERN_EID_LENGTH):
             return
@@ -226,6 +239,15 @@ class HeardEidBuffer:
             # The value comes from whoever called the resolver, which may be
             # another integration; anything but a plain number is no strength.
             rssi = None
+        if self._newest is None or observed_at > self._newest:
+            self._newest = observed_at
+        horizon = self._newest - self._max_age
+        if self._next_prune is None or self._newest >= self._next_prune:
+            self._prune(horizon)
+            self._next_prune = self._newest + _PRUNE_EVERY_S
+        if observed_at < horizon:
+            # Aged already when it arrives (a replayed history): no target.
+            return
         previous = self._entries.get(eid)
         if previous is None:
             self._entries[eid] = HeardEid(observed_at, rssi, frame_length, device_ids)
@@ -250,12 +272,15 @@ class HeardEidBuffer:
 
     def targets(self, now: float) -> dict[bytes, HeardEid]:
         """Return a snapshot ``{eid: sighting}`` and drop aged entries."""
-        horizon = now - self._max_age
+        self._prune(now - self._max_age)
+        return dict(self._entries)
+
+    def _prune(self, horizon: float) -> None:
+        """Drop every entry whose newest sighting lies before ``horizon``."""
         for eid in [
             eid for eid, heard in self._entries.items() if heard.observed_at < horizon
         ]:
             del self._entries[eid]
-        return dict(self._entries)
 
     def discard(self, eid: bytes) -> None:
         """Forget ``eid``, for example once it has been attributed to a device."""
@@ -264,6 +289,8 @@ class HeardEidBuffer:
     def clear(self) -> None:
         """Forget every entry."""
         self._entries.clear()
+        self._newest = None
+        self._next_prune = None
 
     def __len__(self) -> int:
         """Return the number of remembered EIDs, aged ones included."""
