@@ -49,6 +49,10 @@ exit "${GFMY_TEST_EXIT:-0}"
 
 # Runs the command as the test user. ``cat`` of the options file works only through
 # this stub: the file is mode 000, like the root-owned 0600 file in the add-on.
+# ``GFMY_TEST_LOCKED`` names mode 000 folders (separated by ``:``, outermost
+# first) that stand for root-owned 0700 folders the login user cannot enter
+# (BSkando/GoogleFindMy-HA#260); the stub opens them for the duration of the
+# command only, so a path is reachable through this stub and nowhere else.
 STUB_SUDO = """#!/usr/bin/env bash
 printf '%s\\n' "$*" >> "$GFMY_TEST_SUDO_LOG"
 if [ "$1" = cat ]; then
@@ -56,6 +60,14 @@ if [ "$1" = cat ]; then
   rc=0
   cat "$2" || rc=$?
   chmod 000 "$2"
+  exit "$rc"
+fi
+if [ -n "${GFMY_TEST_LOCKED:-}" ]; then
+  IFS=: read -r -a locked <<<"$GFMY_TEST_LOCKED"
+  for path in "${locked[@]}"; do chmod u+rwx "$path"; done
+  rc=0
+  "$@" || rc=$?
+  for ((i = ${#locked[@]} - 1; i >= 0; i--)); do chmod 000 "${locked[i]}"; done
   exit "$rc"
 fi
 exec "$@"
@@ -332,6 +344,64 @@ def test_a_symlinked_output_folder_stops_without_touching_its_target(
     assert target.stat().st_mode & 0o777 == 0o755
     assert list(target.iterdir()) == []
     assert not addon.recorded(".script").exists()
+
+
+def test_symlink_check_sees_through_an_untraversable_share(
+    addon: AddonFixture,
+) -> None:
+    """The link check runs as root, like the ``install -d`` it protects.
+
+    Checked as the login user, ``[ -L ]`` answers "no link" when /share is not
+    traversable for that user, and ``install -d`` then follows the planted link
+    as root (BSkando/GoogleFindMy-HA#260).
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root enters a mode 000 folder directly")
+    target = addon.tmp / "elsewhere"
+    target.mkdir(mode=0o755)
+    (addon.share / "googlefindmy").symlink_to(target)
+    addon.share.chmod(0)
+    try:
+        result = addon.run(GFMY_TEST_LOCKED=str(addon.share))
+    finally:
+        addon.share.chmod(0o755)
+    # The target is the point: on the old check it became 0700 for the login user.
+    assert target.stat().st_mode & 0o777 == 0o755
+    assert list(target.iterdir()) == []
+    assert "symbolic link" in result.stdout + result.stderr
+    assert result.returncode == 1
+    assert not addon.recorded(".script").exists()
+
+
+def test_untraversable_config_root_still_finds_and_copies_the_integration(
+    addon: AddonFixture,
+) -> None:
+    """/homeassistant may be root-owned 0700 (BSkando/GoogleFindMy-HA#260).
+
+    The check for the integration and the reading side of the copy run as
+    root; the login user could not even see that the integration exists.
+    """
+    if os.geteuid() == 0:
+        pytest.skip("root enters a mode 000 folder directly")
+    custom_components = addon.integration.parent
+    ha_root = custom_components.parent
+    custom_components.chmod(0)
+    ha_root.chmod(0)
+    try:
+        result = addon.run(GFMY_TEST_LOCKED=f"{ha_root}:{custom_components}")
+    finally:
+        ha_root.chmod(0o755)
+        custom_components.chmod(0o755)
+    assert result.returncode == 0, result.stdout + result.stderr
+    script = Path(addon.recorded(".script").read_text(encoding="utf-8"))
+    assert script == addon.app_dir / "docker-login" / "entrypoint.sh"
+    assert (addon.app_dir / "main.py").is_file()
+    # The copy belongs to the login user, not to root: only the reading side
+    # of the tar pipe runs through sudo.
+    assert (addon.app_dir / "main.py").stat().st_uid == os.geteuid()
+    calls = addon.sudo_log.read_text(encoding="utf-8").splitlines()
+    assert f"test -f {addon.integration}/main.py" in calls
+    assert any(call.startswith(f"tar -C {addon.integration} ") for call in calls)
 
 
 def test_missing_integration_stops_without_writing(addon: AddonFixture) -> None:
