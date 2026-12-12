@@ -878,6 +878,27 @@ async def _async_authorize_device_call(
         raise Unauthorized(context=call.context, permission=POLICY_CONTROL)
 
 
+def _active_device_identities(coordinator: Any, canonical_id: str) -> list[Any]:
+    """Return the coordinator's identity records of one device.
+
+    One record per candidate identity key, so a device can have several.
+    Compared by the last segment of the canonical id, because a caller may
+    hold the id with or without its account prefix.
+    """
+    wanted = canonical_id.rsplit(":", 1)[-1]
+    return [
+        item
+        for item in coordinator.get_active_device_identities()
+        if str(item.canonical_id).rsplit(":", 1)[-1] == wanted
+    ]
+
+
+def _active_device_identity(coordinator: Any, canonical_id: str) -> Any | None:
+    """Return the first identity record of one device, or ``None``."""
+    identities = _active_device_identities(coordinator, canonical_id)
+    return identities[0] if identities else None
+
+
 def _decrypt_account_key(owner_key: bytes, blob: bytes) -> bytes:
     """Decrypt an account key; the crypto import and the work stay off the loop."""
     from .KeyBackup.cloud_key_decryptor import decrypt_account_key  # noqa: PLC0415
@@ -901,15 +922,7 @@ async def _async_beacon_keys(
     resolver = hass.data.get(DOMAIN, {}).get(DATA_EID_RESOLVER)
     if coordinator is None or resolver is None:
         raise unavailable
-    identity = next(
-        (
-            item
-            for item in coordinator.get_active_device_identities()
-            if str(item.canonical_id).rsplit(":", 1)[-1]
-            == canonical_id.rsplit(":", 1)[-1]
-        ),
-        None,
-    )
+    identity = _active_device_identity(coordinator, canonical_id)
     if identity is None:
         raise unavailable
 
