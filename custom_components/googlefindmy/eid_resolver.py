@@ -1664,6 +1664,9 @@ class GoogleFindMyEIDResolver:
     # Stop flag of the search that is running, ``None`` otherwise; ``stop()``
     # sets it so that a search does not outlive the resolver.
     _clock_search_stop: threading.Event | None = field(init=False, default=None)
+    # Set by ``stop()`` for good: a stopped resolver neither applies a search
+    # result nor writes the anchor store, whose in-memory copy it has cleared.
+    _stopped: bool = field(init=False, default=False)
 
     def __post_init__(self) -> None:
         """Set up caches and schedule the first rotation-aligned refresh."""
@@ -1759,6 +1762,8 @@ class GoogleFindMyEIDResolver:
             self._matched_eids = HeardEidBuffer()
         if not hasattr(self, "_clock_search_stop"):
             self._clock_search_stop = None
+        if not hasattr(self, "_stopped"):
+            self._stopped = False
         if not hasattr(self, "_clock_anchors"):
             self._clock_anchors = {}
         if not hasattr(self, "_clock_search_lock"):
@@ -1885,8 +1890,15 @@ class GoogleFindMyEIDResolver:
         await self._store.async_save([lock.to_dict() for lock in self._locks.values()])
 
     async def _async_save_clock_anchors(self) -> None:
-        """Persist the beacon clock anchors to storage."""
+        """Persist the beacon clock anchors to storage.
 
+        Refused once the resolver is stopped: ``stop()`` clears the anchors
+        in memory only, so a write from then on would replace the file with
+        whatever is left in memory, usually nothing.
+        """
+        if getattr(self, "_stopped", False):
+            _LOGGER.debug("Clock anchor save skipped: the resolver is stopped")
+            return
         await self._anchor_store.async_save(
             [anchor.to_dict() for anchor in self._clock_anchors.values()]
         )
@@ -1904,6 +1916,8 @@ class GoogleFindMyEIDResolver:
         """Schedule persistence of the beacon clock anchors."""
 
         if getattr(self, "_anchor_store", None) is None:  # stubs bypassing __init__
+            return
+        if getattr(self, "_stopped", False):
             return
         self._schedule_save(
             self._async_save_clock_anchors,
@@ -5494,7 +5508,11 @@ class GoogleFindMyEIDResolver:
 
         One search runs at a time; a second call returns ``busy`` at once.
         The search itself runs in an executor and stops when the caller is
-        cancelled or the resolver is stopped.
+        cancelled or the resolver is stopped; a match the thread returns
+        after the resolver was stopped is reported as ``cancelled`` and not
+        applied. The call returns when the search ends: after up to
+        ``listen_seconds`` plus ``time_budget_seconds`` (and the refresh a
+        match triggers).
 
         Args:
             identities: The identities of one tracker, one per candidate
@@ -5762,6 +5780,12 @@ class GoogleFindMyEIDResolver:
         The thread cannot be cancelled, so the flag is what ends it: when the
         caller is cancelled, and when the resolver is stopped (``stop()``
         sets the flag kept in ``_clock_search_stop``).
+
+        The thread reads the flag only every ``_CHECK_EVERY`` counters, so it
+        may return a match found after ``stop()``. Such a result is reported
+        as cancelled and carries no match: applying it would write an anchor
+        into the emptied state of a stopped resolver and from there into the
+        anchor file, replacing every other anchor stored there.
         """
         # On cancellation the lock is released at once, while the thread runs
         # on until it next reads the flag (``_CHECK_EVERY`` counters later),
@@ -5777,6 +5801,8 @@ class GoogleFindMyEIDResolver:
             raise
         finally:
             self._clock_search_stop = None
+        if stop.is_set() or self._stopped:
+            return outcome.as_cancelled()
         return outcome
 
     async def _async_apply_clock_match(  # noqa: PLR0913 - the facts of one match
@@ -5986,6 +6012,9 @@ class GoogleFindMyEIDResolver:
     def stop(self) -> None:
         """Cancel background timers and clear cached state."""
 
+        # First: from here on no search result is applied and no anchor is
+        # written (``_async_run_clock_search``, ``_async_save_clock_anchors``).
+        self._stopped = True
         FOREIGN_READING_TRACKER.clear_curve_provider(self.locked_curve_name)
         self._cancel_callback(self._unsub_alignment, "alignment timer")
         self._unsub_alignment = None

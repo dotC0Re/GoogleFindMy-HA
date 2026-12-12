@@ -497,6 +497,25 @@ class ClockSearchResult:
     centres: tuple[CentreReach, ...] = ()
     centre_source: str | None = None
 
+    def as_cancelled(self) -> ClockSearchResult:
+        """Return this outcome as cancelled, without what a match found.
+
+        For a search whose stop flag was set while it ran: the thread reads
+        the flag only every :data:`_CHECK_EVERY` counters and may still
+        return a match, which must then not be applied. How far it got stays.
+        """
+        return replace(
+            self,
+            result=RESULT_CANCELLED,
+            counter=None,
+            variant=None,
+            is_reversed=False,
+            key_index=None,
+            component=None,
+            matched_eid=None,
+            centre_source=None,
+        )
+
     def as_report(self) -> dict[str, Any]:
         """Return the fields that may be shown: no EID, no key material."""
         report: dict[str, Any] = {

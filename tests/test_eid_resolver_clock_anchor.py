@@ -664,6 +664,57 @@ async def test_stopping_the_resolver_stops_a_running_search(at: Any) -> None:
     assert resolver._clock_search_stop is None
 
 
+@pytest.mark.asyncio
+async def test_a_match_returned_after_stop_is_not_applied(at: Any) -> None:
+    """The thread reads its stop flag only now and then and may still match.
+
+    An unload that lands while the search thread holds a match must not let
+    that match through: the stopped resolver has emptied its anchors, so
+    storing one would replace the anchor file, and every other anchor in it,
+    with this one alone.
+    """
+    other = _anchor(device_id="reg-other")
+    store = _Store([other.to_dict()])
+    resolver = _new_resolver(anchor_store=store)
+    await resolver._async_load_clock_anchors()
+    resolver._unresolved_eids.note(_tracker_eid(NOW), float(NOW))
+
+    async def _stopped_while_running(target: Any, *args: Any) -> Any:
+        outcome = target(*args)
+        assert outcome.result == RESULT_MATCH
+        resolver.stop()
+        return outcome
+
+    resolver.hass.async_add_executor_job = _stopped_while_running  # type: ignore[method-assign]
+    report = await _recover(resolver, [_identity()])
+    await resolver.hass.drain()  # type: ignore[attr-defined]
+
+    assert report["result"] == RESULT_CANCELLED
+    assert report["counters_checked"] > 0
+    for field in ("counter", "variant", "anchor_stored", "resolvable_now"):
+        assert field not in report
+    assert resolver._clock_anchors == {}
+    assert store.payload == [other.to_dict()]
+    assert store.saves == 0
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_resolver_does_not_write_the_anchor_file(at: Any) -> None:
+    """A save that runs after ``stop()`` would write the emptied memory."""
+    store = _Store([_anchor().to_dict()])
+    resolver = _new_resolver(anchor_store=store)
+    await resolver._async_load_clock_anchors()
+
+    pending = resolver._async_save_clock_anchors()
+    resolver.stop()
+    await pending
+    resolver._schedule_clock_anchor_save()
+    await resolver.hass.drain()  # type: ignore[attr-defined]
+
+    assert store.payload == [_anchor().to_dict()]
+    assert store.saves == 0
+
+
 # ---------------------------------------------------------------------------
 # Options of a search: reach ahead, time budget
 # ---------------------------------------------------------------------------
