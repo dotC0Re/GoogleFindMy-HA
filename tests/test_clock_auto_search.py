@@ -785,6 +785,49 @@ async def test_a_search_that_did_not_run_leaves_the_event_open(
 
 
 @pytest.mark.asyncio
+async def test_a_search_that_keeps_not_running_backs_off(harness: _Harness) -> None:
+    harness.resolver.report = {"result": "no_eik"}
+    await harness.raised()
+    start = NOW + AUTO_SEARCH_GRACE_S
+    # Tried at once, again after one look, then after 2, 4, ... looks.
+    expected = {0: 1, 60: 2, 120: 2, 180: 3, 360: 3, 420: 4}
+    for offset, calls in expected.items():
+        await harness.tick(start + offset)
+        await harness.finish()
+        assert len(harness.resolver.calls) == calls, offset
+
+    # A search that runs again ends the backoff.
+    harness.resolver.report = {"result": RESULT_NO_MATCH}
+    await harness.tick(start + 420 + 480)
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+    assert harness.search._deferrals == {}
+
+
+def test_the_backoff_is_capped() -> None:
+    assert clock_auto_search.AUTO_SEARCH_DEFER_BACKOFF_S == 60
+    assert clock_auto_search.AUTO_SEARCH_DEFER_BACKOFF_MAX_S == 3600
+
+
+@pytest.mark.asyncio
+async def test_an_error_of_the_search_backs_off_as_well(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    async def _raise(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        calls.append(1)
+        raise RuntimeError("worker failed")
+
+    monkeypatch.setattr(harness.resolver, "async_recover_beacon_clock", _raise)
+    await harness.raised()
+    start = NOW + AUTO_SEARCH_GRACE_S
+    for offset in (0, 60, 120):
+        await harness.tick(start + offset)
+        await harness.finish()
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_an_error_of_the_search_leaves_the_event_open(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:

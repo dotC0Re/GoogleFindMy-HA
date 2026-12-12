@@ -144,6 +144,13 @@ AUTO_SEARCH_SHORT_BUDGET_S: Final = 30.0
 AUTO_SEARCH_TIME_BUDGET_S: Final = 2 * 3600.0
 AUTO_SEARCH_AHEAD_DAYS: Final = SEARCH_AHEAD_MAX_DAYS
 
+# A search that did not run (an error, no pairing date or key, no targets
+# any more) is tried again after this long, doubled with every further
+# attempt for the same event up to the cap, so that a cause that persists
+# does not start a search on every look.
+AUTO_SEARCH_DEFER_BACKOFF_S: Final = AUTO_SEARCH_TICK_S
+AUTO_SEARCH_DEFER_BACKOFF_MAX_S: Final = 3600
+
 # The full search compares only advertisements heard this strongly: the user
 # was asked to place the tracker next to a scanner, so an advertisement of the
 # tracker is strong, while trackers in other rooms are mostly weaker.
@@ -290,6 +297,21 @@ class DeviceRecord:
             "pair_date": self.pair_date,
             "event": self.event.as_dict() if self.event is not None else None,
         }
+
+
+@dataclass(slots=True)
+class _Deferral:
+    """Searches of one event that did not run, kept in memory only.
+
+    Attributes:
+        event: The event the searches were for; a new event starts afresh.
+        attempts: How many searches of it did not run in a row.
+        not_before: Wall-clock second before which it is not tried again.
+    """
+
+    event: SearchEvent
+    attempts: int
+    not_before: int
 
 
 def _positive_int(value: object) -> int | None:
@@ -439,6 +461,8 @@ class BeaconClockAutoSearch:
         # The device and the event the running search is for, so that the
         # search is cancelled when that event ends (``_cancel_search_of``).
         self._search_for: tuple[str, SearchEvent] | None = None
+        # Per device: the searches of its event that did not run.
+        self._deferrals: dict[str, _Deferral] = {}
         # Two config entries that set up at once start the same instance.
         self._start_lock = asyncio.Lock()
         # Set by ``stop``: a start that was still loading must not arm a
@@ -664,6 +688,7 @@ class BeaconClockAutoSearch:
         if record is None or record.event is None:
             return
         record.event = None
+        self._deferrals.pop(registry_id, None)
         self._clear_issue(registry_id)
         self._cancel_search_of(registry_id)
         _LOGGER.debug(
@@ -721,6 +746,7 @@ class BeaconClockAutoSearch:
             if record.event is not None
             and record.event.state == STATE_PENDING
             and identities.get(registry_id)
+            and not self._backing_off(registry_id, record.event, now_s)
             and self._event_ready(record.event, identities[registry_id][0], now_s)
         )
         # Target counts per signal floor (``None`` for the short search),
@@ -765,6 +791,7 @@ class BeaconClockAutoSearch:
                     list(identities[registry_id]),
                     full=full,
                     searched=event,
+                    started_at=now_s,
                 ),
                 name="googlefindmy_clock_auto_search",
             )
@@ -878,6 +905,7 @@ class BeaconClockAutoSearch:
         *,
         full: bool = False,
         searched: SearchEvent | None = None,
+        started_at: int | None = None,
     ) -> str:
         """Run one search for a device's event and record how it ended."""
         try:
@@ -903,10 +931,46 @@ class BeaconClockAutoSearch:
                 registry_id,
                 type(err).__name__,
             )
+            self._note_deferral(registry_id, searched, started_at)
             return OUTCOME_DEFERRED
-        return await self._async_record_result(
+        outcome = await self._async_record_result(
             registry_id, report, full=full, searched=searched
         )
+        if outcome == OUTCOME_DEFERRED:
+            self._note_deferral(registry_id, searched, started_at)
+        else:
+            self._deferrals.pop(registry_id, None)
+        return outcome
+
+    def _note_deferral(
+        self, registry_id: str, searched: SearchEvent | None, started_at: int | None
+    ) -> None:
+        """Hold back the next search of an event whose search did not run.
+
+        Only for the event that still stands: one that was replaced, settled
+        or forgotten meanwhile needs no backoff.
+        """
+        if (
+            self._stopped
+            or searched is None
+            or started_at is None
+            or self.event_for(registry_id) is not searched
+        ):
+            return
+        known = self._deferrals.get(registry_id)
+        attempts = known.attempts + 1 if known and known.event is searched else 1
+        delay = min(
+            AUTO_SEARCH_DEFER_BACKOFF_S * 2 ** (attempts - 1),
+            AUTO_SEARCH_DEFER_BACKOFF_MAX_S,
+        )
+        self._deferrals[registry_id] = _Deferral(
+            event=searched, attempts=attempts, not_before=started_at + delay
+        )
+
+    def _backing_off(self, registry_id: str, event: SearchEvent, now_s: int) -> bool:
+        """Return whether the event's last searches did not run and it waits."""
+        known = self._deferrals.get(registry_id)
+        return known is not None and known.event is event and now_s < known.not_before
 
     async def _async_record_result(
         self,
@@ -1098,6 +1162,7 @@ class BeaconClockAutoSearch:
         changed = False
         for registry_id in absent:
             if registry.async_get(registry_id) is None:
+                self._deferrals.pop(registry_id, None)
                 if self._records.pop(registry_id).event is not None:
                     self._clear_issue(registry_id)
                     self._cancel_search_of(registry_id)
