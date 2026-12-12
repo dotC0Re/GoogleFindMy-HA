@@ -278,7 +278,7 @@ The specification defines the labels `0x01` to `0x03` for the short keys of S1.2
 
 **Implemented:** the location path follows the chain from each identity key candidate (`rotated_identity_keys` in `decrypt_locations.py`, pure computation without requests) and appends the rotated keys to the candidates after the key from pairing. An own report is tried with the key from pairing first; a rotated key that opens it becomes the device's identity key. Every candidate reaches the coordinator's record, from which the resolver builds one identity per candidate, so the Bluetooth matching derives EIDs from the rotated key too. A chain that does not decrypt yields nothing, and a failure there does not touch the paired key's path.
 
-**Not measured yet:** that the rotated key opens the own reports of the two trackers above.
+**Measured (2026-12-12, both trackers above):** the chain from the key from pairing decrypted each rotated key, and `check_device_keys` found all three stored derived keys belonging to it. After the next poll both trackers' own reports decrypted with the rotated key, the warning `All own-report decryptions failed` stopped, and the resolver held both keys. A Bluetooth sighting resolved through the rotated key is not yet observed.
 
 ---
 
