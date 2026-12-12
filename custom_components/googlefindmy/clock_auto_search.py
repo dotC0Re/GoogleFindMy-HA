@@ -167,8 +167,6 @@ AUTO_SEARCH_PRESENCE_MAX_AGE_S: Final = 3600
 HOME_ZONE_ENTITY_ID: Final = "zone.home"
 
 TRIGGER_PAIR_DATE: Final = "pair_date"
-# Raised by earlier versions for a tracker silent at home; dropped on load.
-_LEGACY_TRIGGER_SILENT: Final = "silent"
 
 STATE_PENDING: Final = "pending"
 STATE_NOT_FOUND: Final = "not_found"
@@ -332,6 +330,20 @@ def beacon_clock_not_found_issue_id(registry_id: str) -> str:
     return f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_{registry_id}"
 
 
+def delete_clock_issue(hass: HomeAssistant, registry_id: str) -> None:
+    """Delete the repair issue of a device, if there is one."""
+    try:
+        ir.async_delete_issue(
+            hass, DOMAIN, beacon_clock_not_found_issue_id(registry_id)
+        )
+    except Exception as err:  # noqa: BLE001 - nothing depends on the delete
+        _LOGGER.debug(
+            "Repair issue for device %s could not be deleted: %s",
+            registry_id,
+            type(err).__name__,
+        )
+
+
 def device_label(hass: HomeAssistant, registry_id: str) -> str:
     """Return the name the user knows a device by, for the repair issue.
 
@@ -359,28 +371,6 @@ def records_from_stored(raw: object) -> dict[str, DeviceRecord]:
             event=_event_from_stored(stored.get("event")),
         )
     return records
-
-
-def legacy_silent_devices(raw: object) -> list[str]:
-    """Return the devices whose stored event is a ``silent`` one.
-
-    Earlier versions raised such events and a repair issue when their search
-    found nothing. The event is not read back (``_event_from_stored``); its
-    issue has to be deleted, or it would stay open with nothing to close it.
-    """
-    devices = raw.get("devices") if isinstance(raw, Mapping) else None
-    if not isinstance(devices, Mapping):
-        return []
-    found: list[str] = []
-    for registry_id, stored in devices.items():
-        event = stored.get("event") if isinstance(stored, Mapping) else None
-        if (
-            isinstance(registry_id, str)
-            and isinstance(event, Mapping)
-            and event.get("trigger") == _LEGACY_TRIGGER_SILENT
-        ):
-            found.append(registry_id)
-    return found
 
 
 def pair_date_raises_event(
@@ -452,10 +442,9 @@ class BeaconClockAutoSearch:
                     stored = None
                 self._records = records_from_stored(stored)
                 self._loaded = True
-                legacy = legacy_silent_devices(stored)
-                for registry_id in legacy:
-                    self._clear_issue(registry_id)
-                if legacy:
+                # Migration of stored ``silent`` events, see the block at the
+                # end of this module.
+                if drop_legacy_silent_issues(self.hass, stored):
                     await self._async_save()
         if self._stopped:
             return
@@ -949,16 +938,7 @@ class BeaconClockAutoSearch:
 
     def _clear_issue(self, registry_id: str) -> None:
         """Delete the repair issue of a device, if there is one."""
-        try:
-            ir.async_delete_issue(
-                self.hass, DOMAIN, beacon_clock_not_found_issue_id(registry_id)
-            )
-        except Exception as err:  # noqa: BLE001 - nothing depends on the delete
-            _LOGGER.debug(
-                "Repair issue for device %s could not be deleted: %s",
-                registry_id,
-                type(err).__name__,
-            )
+        delete_clock_issue(self.hass, registry_id)
 
     def _prune_records(
         self, identities: Mapping[str, Sequence[DeviceIdentity]]
@@ -1044,3 +1024,52 @@ async def async_remove_clock_search_data(hass: HomeAssistant) -> None:
             _LOGGER.debug(
                 "Clock search store could not be removed: %s", type(err).__name__
             )
+
+
+# ----------------------------------------------------------------------------
+# Migration: ``silent`` events of an earlier version of this module.
+#
+# That version raised a ``silent`` event, and a repair issue when its search
+# found nothing, for a tracker that stopped being matched at home. Such
+# events are no longer read back (``_event_from_stored`` accepts only the
+# triggers in ``_TRIGGERS``), but their issues would stay open with nothing to
+# close them. This block, its one call in ``BeaconClockAutoSearch.async_start``
+# and the tests under "Migration: events of earlier versions" in
+# ``tests/test_clock_auto_search.py`` go together once no installation holds
+# such events any more.
+# ----------------------------------------------------------------------------
+
+_LEGACY_TRIGGER_SILENT: Final = "silent"
+
+
+def legacy_silent_devices(raw: object) -> list[str]:
+    """Return the devices whose stored event is a ``silent`` one."""
+    devices = raw.get("devices") if isinstance(raw, Mapping) else None
+    if not isinstance(devices, Mapping):
+        return []
+    found: list[str] = []
+    for registry_id, stored in devices.items():
+        event = stored.get("event") if isinstance(stored, Mapping) else None
+        if (
+            isinstance(registry_id, str)
+            and isinstance(event, Mapping)
+            and event.get("trigger") == _LEGACY_TRIGGER_SILENT
+        ):
+            found.append(registry_id)
+    return found
+
+
+def drop_legacy_silent_issues(hass: HomeAssistant, raw: object) -> bool:
+    """Delete the issues of stored ``silent`` events.
+
+    Returns:
+        ``True`` if there were such events, so that the caller writes the
+        store without them.
+    """
+    legacy = legacy_silent_devices(raw)
+    for registry_id in legacy:
+        delete_clock_issue(hass, registry_id)
+    return bool(legacy)
+
+
+# ---------------------------- end of the migration ----------------------------

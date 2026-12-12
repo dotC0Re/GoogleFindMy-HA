@@ -1099,56 +1099,6 @@ async def test_the_issue_texts_exist_in_english_and_german() -> None:
     )
 
 
-# --- Events of earlier versions --------------------------------------------------
-
-
-def test_a_stored_silent_event_is_not_read_back() -> None:
-    stored = {
-        "devices": {
-            DEVICE: {
-                "pair_date": PAIR_DATE,
-                "event": {
-                    "trigger": "silent",
-                    "created": NOW,
-                    "state": STATE_NOT_FOUND,
-                },
-                "last_match": NOW - DAY,
-                "silent_for": NOW - DAY,
-            },
-            OTHER: {"pair_date": PAIR_DATE, "event": None},
-        }
-    }
-    records = records_from_stored(stored)
-    assert records[DEVICE].pair_date == PAIR_DATE
-    assert records[DEVICE].event is None
-    assert legacy_silent_devices(stored) == [DEVICE]
-    assert legacy_silent_devices(None) == []
-    assert legacy_silent_devices({"devices": {OTHER: "x"}}) == []
-
-
-@pytest.mark.asyncio
-async def test_the_issue_of_a_stored_silent_event_is_deleted_at_start(
-    harness: _Harness,
-) -> None:
-    _Store.payload = {
-        "devices": {
-            DEVICE: {
-                "pair_date": NOW - 400 * DAY,
-                "event": {"trigger": "silent", "created": NOW, "state": "not_found"},
-            }
-        }
-    }
-    harness.issues[ISSUE_ID] = {"translation_key": "beacon_clock_not_found"}
-    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
-
-    await harness.search.async_start()
-    assert harness.issues == {}
-    assert _Store.payload["devices"][DEVICE]["event"] is None
-    await harness.tick(NOW)
-    assert harness.search.event_for(DEVICE) is None
-    assert harness.resolver.calls == []
-
-
 @pytest.mark.asyncio
 async def test_a_tracker_that_stops_being_matched_raises_nothing(
     harness: _Harness,
@@ -1289,3 +1239,55 @@ async def test_a_result_does_not_close_an_event_raised_during_the_search(
     assert await harness.finish() == [clock_auto_search.OUTCOME_DEFERRED]
     assert harness.search.event_for(DEVICE) is replaced
     assert replaced.state == STATE_PENDING
+
+
+# --- Migration: events of earlier versions -------------------------------------
+# These two tests go with the migration block at the end of
+# ``clock_auto_search.py``; remove them together.
+
+
+def test_a_stored_silent_event_is_not_read_back() -> None:
+    stored = {
+        "devices": {
+            DEVICE: {
+                "pair_date": PAIR_DATE,
+                "event": {
+                    "trigger": "silent",
+                    "created": NOW,
+                    "state": STATE_NOT_FOUND,
+                },
+                "last_match": NOW - DAY,
+                "silent_for": NOW - DAY,
+            },
+            OTHER: {"pair_date": PAIR_DATE, "event": None},
+        }
+    }
+    records = records_from_stored(stored)
+    assert records[DEVICE].pair_date == PAIR_DATE
+    assert records[DEVICE].event is None
+    assert legacy_silent_devices(stored) == [DEVICE]
+    assert legacy_silent_devices(None) == []
+    assert legacy_silent_devices({"devices": {OTHER: "x"}}) == []
+
+
+@pytest.mark.asyncio
+async def test_the_issue_of_a_stored_silent_event_is_deleted_at_start(
+    harness: _Harness,
+) -> None:
+    _Store.payload = {
+        "devices": {
+            DEVICE: {
+                "pair_date": NOW - 400 * DAY,
+                "event": {"trigger": "silent", "created": NOW, "state": "not_found"},
+            }
+        }
+    }
+    harness.issues[ISSUE_ID] = {"translation_key": "beacon_clock_not_found"}
+    harness.resolver.identities = [_identity(pair_date=NOW - 400 * DAY)]
+
+    await harness.search.async_start()
+    assert harness.issues == {}
+    assert _Store.payload["devices"][DEVICE]["event"] is None
+    await harness.tick(NOW)
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.resolver.calls == []
