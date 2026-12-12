@@ -529,6 +529,53 @@ Fetch secrets → Unwrap EIK (if wrapped) → Precompute rolling EIDs → Fetch 
 
 **Privacy.** Keys never appear in logs, responses or errors. The response carries the masked address and the first four bytes of the EID, unless `include_raw_response` asks for the whole frame. `search_eid` is never echoed, and an EID the chosen address advertises only by its first four bytes.
 
+## S14. Key Material Check `⟦KEY_CHECK⟧`
+
+`googlefindmy.check_device_keys` (administrators only, always returns a response) compares the key material the integration holds for one tracker with itself and, on request, with what Google lists. It answers one question for a tracker that is heard over Bluetooth but never matched: is the identity key the resolver derives EIDs from the one Google stores for the device? Nothing runs unless it is called, and the module (`key_check.py`) writes no log record.
+
+**Sources.** The resolver gets a device's keys from the coordinator (`IdentityOperations.get_active_device_identities`), which reads three places in a fixed order and takes the first that has a value. That order holds for the plaintext identity key, the encrypted identity key and the pairing date alike. The check reads each place on its own:
+
+| Source | What it is | Survives a restart |
+|---|---|---|
+| `cache` | The coordinator's record per device, written by the decrypt path. Its plaintext key is the one the newest decrypted location response carried | No. After a restart the tracker entity primes the record with its last position only; the key fields are empty until the next location response |
+| `live` | The device's row in the current coordinator data | No |
+| `last` | The device's row in the last device list | No |
+| `fresh` | With `refresh: true`: the registration in a device list fetched for this call | Not kept at all |
+
+For every source that carries an encrypted identity key the check decrypts it in the forms the location path tries (owner key and shared key, both bit-flip states, the envelope form bound to the Google id), so `decrypts_to` is what a location response with that encrypted key would yield. It does not run that path (`async_retrieve_identity_key`), because its failure path may clear the cached owner and shared keys, request EID information, take the poll cycle's owner key refresh claim, record owner key version gaps and log an ERROR. The check's own decryption (`ReadOnlyKeyDecryptor` in `key_check.py`) reads the owner key and the shared key from the entry's token cache once per call and does none of that; each distinct encrypted key is decrypted once, in a worker thread. A key the cache does not hold is not fetched, and an owner key version newer than the cached owner key is not looked up in the vault or refreshed: such a key does not decrypt here, and `owner_key_version` shows which version it needs.
+
+**Response.**
+
+* `resolver`: `identity_keys` (fingerprints of the keys the resolver would use, in the order it gets them), `pair_date`, `secrets_creation_date`. An identity that carries a plaintext key counts as it is; for one that carries only an encrypted key the check decrypts it as the resolver does (the inverted blob first for an MCU tracker, the envelope bound to the Home Assistant device id, the first key that opens), but with its own decryption above instead of the resolver's owner key lookup, which can fetch or refresh the owner key (`async_resolver_identities`). Without a resolver the list is empty.
+* `sources.<name>`: `present`; `identity_keys` (fingerprints of the plaintext keys the record carries); `encrypted_identity_key` and `encrypted_account_key` (`length`, `fingerprint`); `owner_key_version`; `decrypts_to` (fingerprints); `decrypt_error` (the class name of what the decryption raised); `pair_date`; `secrets_creation_date`; `resolver_key_found`; `plaintext_matches_encrypted`. The cache adds `newest_report` (`own_report`, `date`).
+* `consistent`: `identity_key` (one key is common to the resolver and every source that yields one), `encrypted_identity_key`, `encrypted_account_key`, `pair_date`, `secrets_creation_date` (the sources that hold a value all hold the same).
+* With `refresh`: `fresh_error` (`null`, `device_not_listed`, `no_registration` or the class name of what the fetch raised) and `registration`:
+  * `derived_keys.recovery_key`, `.ring_key`, `.unwanted_tracking_key`: `stored_length` and `matches`. The specification derives the three from the identity key (`SHA256(EIK || 0x01)`, `|| 0x02`, `|| 0x03`, first 8 bytes, S1.2) and has them stored in the backend; `matches` says whether the stored value is the one the decrypted identity key yields.
+  * `key_rotation`: `present`, `length`, `parsed`, `rotation_needed` and `rotated_keys` (per entry `encrypted_key_length`, `creation_date`, `rotation_request_date`, and from the action also `decrypted`, `fingerprint` and `derived_keys`), read from `DeviceRegistration.keyRotationInformation` (field 29). The action decrypts each rotated key the way the location path does (S6.4); `derived_keys` compares the stored derived keys with those of that rotated key alone.
+  * `is_shared`, `encrypted_with_shared_secret`, `previous_key_date`, `first_secrets_creation_date`.
+
+Every truth value is `null` where there is nothing to compare: fewer than two holders, no key on one side, nothing stored, or a stored value of another length. `null` is not `false`.
+
+**Reading the result.**
+
+| Finding | Meaning |
+|---|---|
+| `sources.cache.plaintext_matches_encrypted: false` | The record carries a plaintext key that its own encrypted key does not decrypt to: a key left over from an earlier registration. A record keeps its plaintext key when a newer payload brings none (`_METADATA_KEYS` in `coordinator/cache.py`), and the resolver reads the cache first, so it derives EIDs from that key. A fault of the integration |
+| `consistent.identity_key: false` with `consistent.encrypted_identity_key: false` | The sources hold different registrations, for example a device list that changed and a record that did not follow. With `refresh`, `sources.fresh.resolver_key_found: false` then says the resolver does not use Google's current key |
+| `consistent.pair_date: false` | The pairing date differs between the sources; `resolver.pair_date` shows which one the resolver computes the tracker's counter from (S3.3) |
+| `registration.derived_keys.*.matches: true` for all three | Google's record agrees with itself: the decrypted identity key is the one the stored ring, recovery and unwanted tracking protection keys were derived from. If the tracker is still not matched and rejects the ring key (`read_beacon_state`, S13: `eik_matches: false`), the tracker runs on another identity key than Google stores |
+| `registration.derived_keys.*.matches: false` | The integration decrypts another key than the one Google derived the stored keys from: a wrong bit-flip state or a key that was rotated |
+| `matches: null` with `stored_length: 0` | The device list does not carry the derived keys for this device; the comparison cannot be made |
+| `registration.key_rotation.rotated_keys` not empty | Google lists rotated identity keys for the device. The location path puts the newest one that decrypts first, unless the stored derived keys contradict it, and keeps the key from pairing as a candidate (S6.4) |
+| `rotated_keys[].derived_keys.*.matches: true` for all three | The stored derived keys belong to that rotated key, not to the key in `encryptedUserSecrets` |
+| `decrypt_error` set | The encrypted key could not be decrypted with the keys the entry's token cache holds now: `OwnerKeyNotCachedError` (no usable owner key cached, and the shared key did not open it either) or `IdentityKeyNotDecryptedError` (no form opened it; with an `owner_key_version` above the cached owner key's version, a version gap the regular path resolves through the vault or a refresh). A regular location response may still decrypt it |
+
+**Limits.** The field names and forms of `keyRotationInformation`, `previousEikDate` and `firstSecretsCreationDate` are taken from a reverse-engineered schema (the open-source Spot app); the form of `keyRotationInformation` is confirmed by the observation in S6.4, the meaning of the other two by no observation; a blob that does not parse is reported as `parsed: false`, and a date is the field read as a `Time`, not a confirmed meaning. Whether the device list returns the three derived keys for a given tracker is not measured. The check cannot see what the tracker itself holds; that is S13.
+
+**What it touches.** Nothing is sent to the tracker. Without `refresh` nothing is sent at all: the decryption reads the account name, the owner key and the shared key from the entry's token cache and writes nothing there, and neither the resolver's key path nor the owner key refresh throttle and version register are used. With `refresh` one device list request is sent, the request a regular update sends, which can renew the access token in the entry's token cache as any update does. The list it returns is parsed for the response and handed to nobody: not to the coordinator, its records or the schema-drift comparison (root `AGENTS.md`, section 5). Decrypted keys stay in the memory of the call and are dropped with it, also from the decrypt path's key memory, which the check does not fill; no record or row is written. `tests/test_key_check.py::test_the_read_only_decryption_reads_the_cache_once_and_writes_nothing` pins this for a key that decrypts and one that decrypts under nothing.
+
+**Privacy.** The response holds truth values, counts, lengths, UTC calendar dates, owner key versions, class names and fingerprints. It holds no key, no EID, no address, no identifier and no name. A fingerprint is the first four hexadecimal characters of `SHA-256("googlefindmy.check_device_keys" || 0x00 || value)`: 16 bits, enough to tell the few keys of one device apart (two different keys share a fingerprint once in 65 536) and of no use for finding a 256-bit key. The label keeps it from being a prefix of a value used elsewhere, because `SHA-256(EIK)` without a label is the key of own location reports (S6). Equal values give equal fingerprints across sources and calls, which is what the comparison needs. `tests/test_key_check.py::test_the_report_carries_no_key_and_is_plain_data` asserts the limits; change one only together with it.
+
 ## Appendix A — Evidence-anchored Pseudocode `⟦APPX_PSEUDOCODE⟧`
 
 ### A1. EID derivation (Measured pattern; secp160r1 default)
