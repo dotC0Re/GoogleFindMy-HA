@@ -59,6 +59,9 @@ HOME = (10.0, 20.0)
 
 MODULE_LOGGER = "custom_components.googlefindmy.clock_auto_search"
 
+# What ``_Harness.finish`` reports for a search that was cancelled.
+CANCELLED: Final = "cancelled"
+
 
 def _identity(registry_id: str = DEVICE, **overrides: Any) -> DeviceIdentity:
     fields: dict[str, Any] = {
@@ -253,10 +256,28 @@ class _Harness:
         await self.search.async_tick(now=now)
 
     async def finish(self) -> list[Any]:
-        """Wait for the searches that were started and return their outcomes."""
-        outcomes = [await task for task in self.tasks]
+        """Wait for the searches that were started and return their outcomes.
+
+        A search that was cancelled counts as ``CANCELLED``. One that is still
+        held after a few seconds fails the test instead of hanging it.
+        """
+        outcomes: list[Any] = []
+        for task in self.tasks:
+            try:
+                outcomes.append(await asyncio.wait_for(task, timeout=5))
+            except asyncio.CancelledError:
+                outcomes.append(CANCELLED)
         self.tasks.clear()
         return outcomes
+
+    async def searching(self, now: int) -> asyncio.Task[Any]:
+        """Tick at ``now`` with the resolver held, and return the running search."""
+        self.resolver.gate = asyncio.Event()
+        await self.tick(now)
+        await asyncio.sleep(0)
+        task = self.search.search_task
+        assert task is not None
+        return task
 
     async def not_found(self) -> int:
         """Raise an event and let its search find nothing; return the time."""
@@ -1300,10 +1321,136 @@ async def test_a_result_does_not_close_an_event_raised_during_the_search(
     replaced = harness.search.event_for(DEVICE)
     assert replaced is not None and replaced.pair_date == later - 30
 
-    harness.resolver.gate.set()
-    assert await harness.finish() == [clock_auto_search.OUTCOME_DEFERRED]
+    # The search of the replaced event is cancelled; the new event waits for
+    # a search of its own.
+    assert await harness.finish() == [CANCELLED]
     assert harness.search.event_for(DEVICE) is replaced
     assert replaced.state == STATE_PENDING
+
+
+# --- A running search ends with its event ----------------------------------------
+
+
+async def _requested_full_search(harness: _Harness) -> tuple[int, asyncio.Task[Any]]:
+    """Let the short search fail, request the full one and hold it running."""
+    failed_at = await harness.not_found()
+    harness.resolver.gate = asyncio.Event()
+    assert await harness.search.async_request_retry(DEVICE, now=failed_at + 60)
+    await asyncio.sleep(0)
+    task = harness.search.search_task
+    assert task is not None
+    assert harness.resolver.calls[-1][1]["min_rssi"] == AUTO_SEARCH_NEAR_MIN_RSSI
+    return failed_at, task
+
+
+@pytest.mark.asyncio
+async def test_a_match_of_the_regular_lookup_cancels_the_full_search(
+    harness: _Harness,
+) -> None:
+    failed_at, _task = await _requested_full_search(harness)
+    harness.resolver.sightings[DEVICE] = SimpleNamespace(observed_at=failed_at + 90)
+    await harness.tick(failed_at + 120)
+
+    assert await harness.finish() == [CANCELLED]
+    assert harness.search.search_task is None
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.issues == {}
+
+
+@pytest.mark.asyncio
+async def test_switching_off_cancels_the_full_search(harness: _Harness) -> None:
+    failed_at, _task = await _requested_full_search(harness)
+    harness.options[OPT_AUTOMATIC_CLOCK_SEARCH] = False
+    await harness.tick(failed_at + 120)
+
+    assert await harness.finish() == [CANCELLED]
+    assert harness.search.event_for(DEVICE) is None
+    assert harness.issues == {}
+
+
+@pytest.mark.asyncio
+async def test_a_device_that_left_the_registry_cancels_its_search(
+    harness: _Harness,
+) -> None:
+    failed_at, _task = await _requested_full_search(harness)
+    harness.resolver.identities = []
+    del harness.devices[DEVICE]
+    await harness.tick(failed_at + 120)
+
+    assert await harness.finish() == [CANCELLED]
+    assert harness.search.event_for(DEVICE) is None
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_another_event_leaves_the_search_running(
+    harness: _Harness,
+) -> None:
+    harness.resolver.identities = [_identity(OTHER), _identity(DEVICE)]
+    await harness.search.async_start()
+    await harness.tick(NOW)
+    task = await harness.searching(NOW + AUTO_SEARCH_GRACE_S)
+    running_for = harness.resolver.calls[-1][0][0].registry_id
+
+    other = OTHER if running_for == DEVICE else DEVICE
+    harness.resolver.sightings[other] = SimpleNamespace(observed_at=NOW + 60)
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S + 60)
+    assert harness.search.event_for(other) is None
+    assert harness.search.search_task is task
+
+    harness.resolver.gate.set()
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+
+
+@pytest.mark.asyncio
+async def test_a_running_full_search_is_not_cut_off_by_the_wait_limit(
+    harness: _Harness,
+) -> None:
+    failed_at, task = await _requested_full_search(harness)
+    await harness.tick(failed_at + 60 + AUTO_SEARCH_WAIT_LIMIT_S + 1)
+    assert harness.search.search_task is task
+    event = harness.search.event_for(DEVICE)
+    assert event is not None and event.retry is True
+
+    harness.resolver.gate.set()
+    assert await harness.finish() == [clock_auto_search.OUTCOME_NOT_FOUND]
+
+
+# --- Stop while a look is in flight ----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_the_write_of_a_tick_starts_no_search(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await harness.raised()
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    original_save = _Store.async_save
+
+    async def _slow_save(self: Any, payload: Any) -> None:
+        entered.set()
+        await gate.wait()
+        await original_save(self, payload)
+
+    monkeypatch.setattr(_Store, "async_save", _slow_save)
+    # A second device appears, so the tick writes before it would search.
+    harness.resolver.identities = [_identity(), _identity(OTHER)]
+    tick = asyncio.create_task(harness.tick(NOW + AUTO_SEARCH_GRACE_S))
+    await entered.wait()
+    harness.search.stop()
+    gate.set()
+    await tick
+
+    assert harness.search.search_task is None
+    assert harness.tasks == []
+    assert harness.resolver.calls == []
+
+    # Stopped: no tick and no write any more.
+    saves = _Store.saves
+    await harness.tick(NOW + AUTO_SEARCH_GRACE_S + 60)
+    await harness.search._async_save()
+    assert _Store.saves == saves
+    assert harness.resolver.calls == []
 
 
 # --- Migration: events of earlier versions -------------------------------------

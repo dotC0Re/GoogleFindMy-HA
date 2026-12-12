@@ -429,6 +429,9 @@ class BeaconClockAutoSearch:
         self._loaded = False
         self._unsub: CALLBACK_TYPE | None = None
         self._search_task: asyncio.Task[str] | None = None
+        # The device and the event the running search is for, so that the
+        # search is cancelled when that event ends (``_cancel_search_of``).
+        self._search_for: tuple[str, SearchEvent] | None = None
         # Two config entries that set up at once start the same instance.
         self._start_lock = asyncio.Lock()
         # Set by ``stop``: a start that was still loading must not arm a
@@ -505,6 +508,34 @@ class BeaconClockAutoSearch:
         task = self._search_task
         return task if task is not None and not task.done() else None
 
+    def _searching(self, event: SearchEvent) -> bool:
+        """Return whether the running search is the one for ``event``."""
+        return (
+            self.search_task is not None
+            and self._search_for is not None
+            and self._search_for[1] is event
+        )
+
+    def _cancel_search_of(self, registry_id: str) -> None:
+        """Cancel the running search if it runs for ``registry_id``.
+
+        Called when the event the search is for ends: the device was matched,
+        left the registry, was switched off or provisioned anew. Cancelling
+        the task cancels ``async_recover_beacon_clock``, which sets the stop
+        flag its search thread reads, and releases the resolver's search
+        lock.
+        """
+        task = self.search_task
+        if task is None or self._search_for is None:
+            return
+        if self._search_for[0] != registry_id:
+            return
+        task.cancel()
+        _LOGGER.debug(
+            "Automatic clock search for device %s cancelled: its event ended",
+            registry_id,
+        )
+
     # ------------------------------------------------------------------
     # One look at the events
     # ------------------------------------------------------------------
@@ -515,7 +546,7 @@ class BeaconClockAutoSearch:
         Args:
             now: Wall-clock time, for tests; the current time otherwise.
         """
-        if not self._loaded:
+        if not self._loaded or self._stopped:
             return
         now_s = int(time.time() if now is None else now)
         identities = self._resolver.clock_search_identities()
@@ -528,6 +559,9 @@ class BeaconClockAutoSearch:
         changed |= self._settle_events(identities, now_s)
         if changed:
             await self._async_save()
+            if self._stopped:
+                # Released during the write: start nothing on its resolver.
+                return
         self._start_next_search(identities, now_s)
 
     def _entry_enabled(self, entry_id: str | None) -> bool:
@@ -576,9 +610,11 @@ class BeaconClockAutoSearch:
                 or not self._advertises_fmdn(identity)
             ):
                 continue
-            # A new provisioning replaces whatever was open for the old one.
+            # A new provisioning replaces whatever was open for the old one,
+            # and the search of the old one, if it runs.
             if record.event is not None:
                 self._clear_issue(registry_id)
+                self._cancel_search_of(registry_id)
             record.event = SearchEvent(
                 trigger=TRIGGER_PAIR_DATE, created=now_s, pair_date=pair_date
             )
@@ -609,6 +645,7 @@ class BeaconClockAutoSearch:
             else:
                 record.event = None
                 self._clear_issue(registry_id)
+                self._cancel_search_of(registry_id)
             _LOGGER.debug(
                 "Automatic clock search: event of device %s dropped (%s)",
                 registry_id,
@@ -639,7 +676,9 @@ class BeaconClockAutoSearch:
             return "the device sends no FMDN frames"
         if event.state != STATE_PENDING:
             return None
-        waited = _wait_over(event, now_s)
+        # A search that runs for the event is not cut off by the wait limit:
+        # the limit is for an event that cannot start.
+        waited = None if self._searching(event) else _wait_over(event, now_s)
         if waited is not None:
             return waited
         if device_identities and not self._entry_enabled(
@@ -702,6 +741,7 @@ class BeaconClockAutoSearch:
             # Not awaited: the tick returns at once and the task records its
             # own outcome. The next event waits for a later tick, because
             # ``search_task`` is set until this one is done.
+            self._search_for = (registry_id, event)
             self._search_task = self.hass.async_create_background_task(
                 self._async_search(
                     registry_id,
@@ -835,8 +875,10 @@ class BeaconClockAutoSearch:
                 min_rssi=AUTO_SEARCH_NEAR_MIN_RSSI if full else None,
             )
         except asyncio.CancelledError:
-            # ``stop`` or shutdown: the event stays pending as stored, and the
-            # resolver ends its search thread through the stop flag.
+            # ``stop``, shutdown, or the end of the event the search was for
+            # (``_cancel_search_of``). The resolver ends its search thread
+            # through the stop flag; after a ``stop`` the event stays pending
+            # as stored.
             raise
         except Exception as err:  # noqa: BLE001 - the event stays open
             _LOGGER.debug(
@@ -863,6 +905,8 @@ class BeaconClockAutoSearch:
         belongs to it alone: a new pairing date raised during the search
         replaces the event, and the new one waits for a search of its own.
         """
+        if self._stopped:
+            return OUTCOME_DEFERRED
         # Looked up again: ticks ran during the search and may have settled
         # the event, replaced it or forgotten the device meanwhile.
         record = self._records.get(registry_id)
@@ -1019,6 +1063,7 @@ class BeaconClockAutoSearch:
             if registry.async_get(registry_id) is None:
                 if self._records.pop(registry_id).event is not None:
                     self._clear_issue(registry_id)
+                    self._cancel_search_of(registry_id)
                 changed = True
         return changed
 
@@ -1027,7 +1072,13 @@ class BeaconClockAutoSearch:
     # ------------------------------------------------------------------
 
     async def _async_save(self) -> None:
-        """Write the device records to the store."""
+        """Write the device records to the store; nothing once stopped.
+
+        A stopped instance was released; the instance that replaces it loads
+        the store and must not be overwritten by a late write of this one.
+        """
+        if self._stopped:
+            return
         payload = {
             "devices": {
                 registry_id: record.as_dict()
