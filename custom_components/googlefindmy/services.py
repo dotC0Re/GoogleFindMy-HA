@@ -92,9 +92,10 @@ from .eid_resolver import (
     _normalize_encrypted_blob,
 )
 from .key_check import (
+    ReadOnlyKeyDecryptor,
     async_check_device_keys,
-    async_decrypt_identity_key,
     async_fetch_device_list,
+    async_resolver_identities,
 )
 from .map_view import _is_map_view_enabled_for_entry
 
@@ -169,6 +170,9 @@ _CLOCK_RECOVERY_KEY_TIMEOUT_S = 45.0
 # a Bluetooth controller reports (dBm).
 _CLOCK_RECOVERY_MIN_BUDGET_S = 10
 _RSSI_MIN_DBM = -127
+# Time limit for deriving the keys the resolver would use in
+# ``check_device_keys``; the decryption there reads cached keys only.
+_CHECK_DEVICE_KEYS_RESOLVER_TIMEOUT_S = 45.0
 _CHECK_DEVICE_KEYS_SCHEMA = vol.Schema(
     {
         vol.Required("device_id"): str,
@@ -2026,11 +2030,14 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         """Compare the key material held for one tracker across its sources.
 
         The comparison and the report are ``key_check``'s; this handler
-        resolves the device, asks the resolver for the keys it would use and
-        supplies the two functions that reach outside: decrypting an
-        encrypted identity key and, with ``refresh``, fetching the device
-        list once more. Reads only: no device data is stored, and nothing is
-        sent to the tracker (``docs/FMDN.md``, section S14).
+        resolves the device, derives the keys the resolver would use from the
+        coordinator's identities and supplies the decryption and, with
+        ``refresh``, the one request: the device list once more. The
+        decryption reads the owner key and the shared key from the entry's
+        token cache and sends nothing; the resolver's own key path is not
+        run, because it may fetch or refresh the owner key. Reads only: no
+        device data or key is stored, and nothing is sent to the tracker
+        (``docs/FMDN.md``, section S14).
         """
         await _async_authorize_device_call(hass, call, call.data.get("device_id"), ctx)
         device_id = str(call.data["device_id"])
@@ -2042,6 +2049,7 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
                 translation_key="beacon_keys_unavailable",
             )
         cache = getattr(coordinator, "cache", None)
+        decryptor = ReadOnlyKeyDecryptor(cache)
 
         # The keys the resolver would use. Having none is a finding of the
         # check, not an error: the sources are compared all the same.
@@ -2049,17 +2057,21 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
         resolver_identities: list[Any] = []
         if resolver is not None:
             try:
-                async with asyncio.timeout(_CLOCK_RECOVERY_KEY_TIMEOUT_S):
-                    resolver_identities = await resolver._normalize_identities(
+                async with asyncio.timeout(_CHECK_DEVICE_KEYS_RESOLVER_TIMEOUT_S):
+                    resolver_identities = await async_resolver_identities(
                         _active_device_identities(coordinator, canonical_id),
-                        cache=cache,
+                        decryptor,
                     )
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("EIK not usable: %s", type(err).__name__)
 
+        # The envelope form is bound to the Google id; a caller may hold it
+        # with an account prefix, which the id in a location response lacks.
+        envelope_aad = canonical_id.rsplit(":", 1)[-1]
+
         async def _decrypt(blob: bytes, owner_key_version: int | None) -> list[bytes]:
-            return await async_decrypt_identity_key(
-                blob, owner_key_version, cache=cache, canonical_id=canonical_id
+            return await decryptor.decrypt(
+                blob, owner_key_version, envelope_aad=envelope_aad
             )
 
         async def _fetch() -> Any:

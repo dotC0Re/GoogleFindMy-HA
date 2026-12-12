@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from types import SimpleNamespace
 from typing import Any
 
@@ -139,7 +140,7 @@ async def _check(
     coordinator: Any,
     *,
     resolver: list[Any] | None = None,
-    decrypt: _Decrypt | None = None,
+    decrypt: key_check.DecryptIdentityKey | None = None,
     fetch: Any = None,
 ) -> dict[str, Any]:
     return await async_check_device_keys(
@@ -197,6 +198,9 @@ def test_a_fingerprint_is_no_prefix_of_a_hash_used_elsewhere() -> None:
         (True, None),
         ("1794787200", None),
         (10**20, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
     ],
 )
 def test_a_date_is_a_utc_calendar_day_or_nothing(
@@ -655,34 +659,251 @@ async def test_the_report_carries_no_key_and_is_plain_data() -> None:
 # ---------------------------------------------------------------------------
 
 
+# Arbitrary wrapping keys and an account name for the read-only decryption.
+OWNER_KEY = bytes(range(200, 232))
+SHARED_KEY = bytes(range(32, 64))
+ACCOUNT = "user@example.invalid"
+
+
+class _RecordingCache:
+    """Token cache double: serves ``get`` from a table, records everything else."""
+
+    def __init__(self, values: dict[str, Any]) -> None:
+        self.values = dict(values)
+        self.reads: list[str] = []
+        self.writes: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def get(self, name: str) -> Any:
+        self.reads.append(name)
+        return self.values.get(name)
+
+    def __getattr__(self, name: str) -> Any:
+        # set, get_or_set, sync_set, sync_pop, async_set_cached_value, ...
+        def _record(*args: Any, **_kwargs: Any) -> None:
+            self.writes.append((name, args))
+
+        return _record
+
+
+def _wrapping_cache(*, owner: bool = True, shared: bool = True) -> _RecordingCache:
+    """A cache under the entry names the regular readers use."""
+    from custom_components.googlefindmy.KeyBackup import shared_key_retrieval
+    from custom_components.googlefindmy.SpotApi.GetEidInfoForE2eeDevices import (
+        get_owner_key,
+    )
+
+    values: dict[str, Any] = {"username": ACCOUNT}
+    if owner:
+        values[get_owner_key._user_cache_key(ACCOUNT)] = {
+            "key": OWNER_KEY.hex(),
+            "version": 3,
+        }
+    if shared:
+        values[shared_key_retrieval._CACHE_KEY_BASE] = SHARED_KEY.hex()
+    return _RecordingCache(values)
+
+
+def _seal(key: bytes, wrapping_key: bytes, *, aad: bytes | None = None) -> bytes:
+    from custom_components.googlefindmy.KeyBackup.cloud_key_decryptor import (
+        encrypt_aes_gcm,
+    )
+
+    return encrypt_aes_gcm(wrapping_key, key, additional_data=aad)
+
+
+@pytest.fixture
+def outside_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace every function of the regular key path that reaches outside."""
+    from custom_components.googlefindmy.NovaApi.ExecuteAction.LocateTracker import (
+        decrypt_locations,
+    )
+    from custom_components.googlefindmy.SpotApi.GetEidInfoForE2eeDevices import (
+        get_owner_key,
+    )
+
+    calls: list[str] = []
+
+    def _recorder(name: str) -> Any:
+        async def _async(*_args: Any, **_kwargs: Any) -> Any:
+            calls.append(name)
+            raise AssertionError(name)
+
+        return _async
+
+    for module, names in (
+        (
+            decrypt_locations,
+            (
+                "async_retrieve_identity_key",
+                "async_get_owner_key",
+                "async_get_shared_key",
+                "async_get_eid_info",
+                "async_get_vault_owner_key",
+            ),
+        ),
+        (get_owner_key, ("async_get_eid_info",)),
+        (key_check, ("async_request_device_list",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, _recorder(name))
+    for name in (
+        "claim_owner_key_spot_refresh",
+        "record_owner_key_version_gap",
+        "record_owner_key_version_resolved",
+    ):
+
+        def _sync(*_args: Any, _name: str = name, **_kwargs: Any) -> Any:
+            calls.append(_name)
+            raise AssertionError(_name)
+
+        monkeypatch.setattr(decrypt_locations, name, _sync)
+    return calls
+
+
 @pytest.mark.asyncio
-async def test_the_decrypt_adapter_runs_the_regular_identity_key_path(
+async def test_the_read_only_decryption_reads_the_cache_once_and_writes_nothing(
+    outside_calls: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """The check decrypts without the regular path's side effects.
+
+    One blob opens under the owner key, one under nothing at all. Neither
+    writes to or deletes from the token cache, sends a request, takes a
+    refresh claim or logs an ERROR.
+    """
+    cache = _wrapping_cache()
+    decryptor = key_check.ReadOnlyKeyDecryptor(cache)
+    good = _seal(EIK_NOW, OWNER_KEY)
+    hopeless = _seal(EIK_OLD, b"\x77" * 32)
+    rows = [_row(blob=good), _row(blob=hopeless), _row(blob=good)]
+    coordinator = _coordinator(
+        cache={CANONICAL_ID: rows[0]}, live=[rows[1]], last=[rows[2]]
+    )
+
+    async def _decrypt(blob: bytes, version: int | None) -> list[bytes]:
+        return await decryptor.decrypt(blob, version, envelope_aad="device-1")
+
+    with caplog.at_level(logging.DEBUG):
+        report = await _check(coordinator, decrypt=_decrypt)
+        with pytest.raises(key_check.IdentityKeyNotDecryptedError):
+            await decryptor.decrypt(hopeless)
+
+    assert report["sources"][SOURCE_CACHE]["decrypts_to"] == [fingerprint(EIK_NOW)]
+    assert report["sources"][SOURCE_LAST]["decrypts_to"] == [fingerprint(EIK_NOW)]
+    live = report["sources"][SOURCE_LIVE]
+    assert live["decrypts_to"] == []
+    assert live["decrypt_error"] == "IdentityKeyNotDecryptedError"
+    assert cache.writes == []
+    assert outside_calls == []
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    # Read once: the account name, then the first owner and shared key entry.
+    assert cache.reads == ["username", f"owner_key_{ACCOUNT}", "shared_key"]
+
+
+@pytest.mark.asyncio
+async def test_each_distinct_blob_is_decrypted_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: list[tuple[Any, Any, Any]] = []
+    import asyncio
 
-    async def _retrieve(
-        registration: Any, *, cache: Any, device_id: Any
-    ) -> list[bytes]:
-        seen.append((registration, cache, device_id))
-        return [EIK_NOW]
+    offloaded: list[Any] = []
+    real_to_thread = asyncio.to_thread
 
-    monkeypatch.setattr(key_check, "async_retrieve_identity_key", _retrieve)
-    cache = object()
-    keys = await key_check.async_decrypt_identity_key(
-        BLOB_NOW, 3, cache=cache, canonical_id=CANONICAL_ID
+    async def _counting(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        offloaded.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _counting)
+    decryptor = key_check.ReadOnlyKeyDecryptor(_wrapping_cache())
+    blob = _seal(EIK_NOW, OWNER_KEY)
+    for version in (3, None, 3):
+        assert await decryptor.decrypt(blob, version) == [EIK_NOW]
+    assert offloaded == [key_check.unwrap_identity_key]
+
+
+@pytest.mark.asyncio
+async def test_the_read_only_decryption_tries_the_forms_of_the_regular_path() -> None:
+    from custom_components.googlefindmy.FMDNCrypto.mcu_utils import flip_bits
+
+    decryptor = key_check.ReadOnlyKeyDecryptor(_wrapping_cache())
+    # Shared key, bit-inverted blob (MCU tracker).
+    assert await decryptor.decrypt(flip_bits(_seal(EIK_NOW, SHARED_KEY), True)) == [
+        EIK_NOW
+    ]
+    # Envelope form bound to the device id.
+    envelope = _seal(EIK_OLD, OWNER_KEY, aad=b"device-1")
+    assert await decryptor.decrypt(envelope, envelope_aad="device-1") == [EIK_OLD]
+    with pytest.raises(key_check.IdentityKeyNotDecryptedError):
+        await decryptor.decrypt(envelope, envelope_aad="device-2")
+
+
+@pytest.mark.asyncio
+async def test_without_a_cached_owner_key_nothing_is_fetched(
+    outside_calls: list[str],
+) -> None:
+    cache = _wrapping_cache(owner=False)
+    decryptor = key_check.ReadOnlyKeyDecryptor(cache)
+    # The shared key alone still opens what it wraps.
+    assert await decryptor.decrypt(_seal(EIK_NOW, SHARED_KEY)) == [EIK_NOW]
+    with pytest.raises(key_check.OwnerKeyNotCachedError):
+        await decryptor.decrypt(_seal(EIK_NOW, OWNER_KEY))
+    empty = key_check.ReadOnlyKeyDecryptor(_RecordingCache({}))
+    with pytest.raises(key_check.OwnerKeyNotCachedError):
+        await empty.decrypt(_seal(EIK_NOW, OWNER_KEY))
+    assert cache.writes == []
+    assert outside_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_stored_key_in_another_form_is_read_and_left_alone() -> None:
+    import base64
+
+    cache = _RecordingCache(
+        {
+            "owner_key": base64.b64encode(OWNER_KEY).decode(),
+            "shared_key": "not a key",
+        }
     )
-    assert keys == [EIK_NOW]
-    registration, used_cache, device_id = seen[0]
-    assert registration.encryptedUserSecrets.encryptedIdentityKey == BLOB_NOW
-    assert registration.encryptedUserSecrets.ownerKeyVersion == 3
-    assert used_cache is cache
-    assert device_id == "device-1"
+    decryptor = key_check.ReadOnlyKeyDecryptor(cache)
+    assert await decryptor.decrypt(_seal(EIK_NOW, OWNER_KEY)) == [EIK_NOW]
+    assert cache.writes == []
 
-    await key_check.async_decrypt_identity_key(
-        BLOB_NOW, None, cache=cache, canonical_id="device-1"
+
+@pytest.mark.asyncio
+async def test_the_resolver_identities_are_derived_without_its_key_path(
+    outside_calls: list[str],
+) -> None:
+    from custom_components.googlefindmy.FMDNCrypto.mcu_utils import flip_bits
+
+    decryptor = key_check.ReadOnlyKeyDecryptor(_wrapping_cache())
+    plain = SimpleNamespace(identity_key=EIK_OLD, pair_date=PAIR_OLD)
+    sealed = SimpleNamespace(
+        identity_key=None,
+        encrypted_identity_key=_seal(EIK_NOW, OWNER_KEY, aad=REGISTRY_ID.encode()),
+        registry_id=REGISTRY_ID,
+        pair_date=PAIR_NOW,
+        secrets_creation_date=None,
     )
-    assert seen[1][0].encryptedUserSecrets.ownerKeyVersion == 0
+    hopeless = SimpleNamespace(
+        identity_key=None, encrypted_identity_key=_seal(EIK_NOW, b"\x01" * 32)
+    )
+    mcu = SimpleNamespace(
+        identity_key=None,
+        encrypted_identity_key=flip_bits(_seal(EIK_OLD, OWNER_KEY), True),
+        fast_pair_model_id="003200",
+    )
+
+    identities = await key_check.async_resolver_identities(
+        [plain, sealed, hopeless, mcu], decryptor
+    )
+
+    assert identities[0] is plain
+    assert [identity.identity_key for identity in identities] == [
+        EIK_OLD,
+        EIK_NOW,
+        EIK_OLD,
+    ]
+    assert identities[1].pair_date == PAIR_NOW
+    assert outside_calls == []
 
 
 @pytest.mark.asyncio

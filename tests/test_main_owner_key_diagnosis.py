@@ -509,10 +509,6 @@ _OWNER_KEY_VERSION_WRITERS = {
     # Registers a new tracker: EncryptedUserSecrets of the pairing request,
     # not a Spot owner-key request.
     "SpotApi/CreateBleDevice/create_ble_device.py",
-    # No request at all: ``async_decrypt_identity_key`` copies the version a
-    # device record carries into a local ``DeviceRegistration`` and hands it
-    # to the regular identity key path. Nothing built there is sent.
-    "key_check.py",
 }
 
 

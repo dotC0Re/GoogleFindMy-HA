@@ -19,27 +19,18 @@ from tests.helpers.service_doubles import FakeServiceRegistry
 
 # Arbitrary test bytes, no real key material.
 EIK = bytes(range(32))
+OTHER_EIK = bytes(range(64, 96))
 BLOB = b"\xa1" * 60
 DEVICE_ID = "device-1"
+REGISTRY_ID = "ha-device-1"
 PAIR_DATE = 1794787200  # 2026-11-16 UTC
 
 
 class _Resolver:
-    """Resolver double: returns the identities it would use for the device."""
+    """Resolver double. Its own key path must not run for the check."""
 
-    def __init__(self) -> None:
-        self.error: Exception | None = None
-        self.calls: list[tuple[list[Any], Any]] = []
-
-    async def _normalize_identities(self, items: list[Any], *, cache: Any) -> list[Any]:
-        self.calls.append((items, cache))
-        if self.error is not None:
-            raise self.error
-        return [
-            SimpleNamespace(
-                identity_key=EIK, pair_date=PAIR_DATE, secrets_creation_date=None
-            )
-        ]
+    async def _normalize_identities(self, *_args: Any, **_kwargs: Any) -> list[Any]:
+        raise AssertionError("the resolver's key path ran")
 
 
 class _Harness:
@@ -51,11 +42,20 @@ class _Harness:
         self.cache = object()
         self.session = object()
         self.decrypt_calls: list[dict[str, Any]] = []
+        self.decryptor_caches: list[Any] = []
         self.fetch_calls: list[dict[str, Any]] = []
         self.identities = [
-            SimpleNamespace(canonical_id="account:other", identity_key=None),
-            SimpleNamespace(canonical_id=f"account:{DEVICE_ID}", identity_key=None),
+            SimpleNamespace(canonical_id="account:other", identity_key=OTHER_EIK),
+            SimpleNamespace(
+                canonical_id=f"account:{DEVICE_ID}",
+                identity_key=None,
+                encrypted_identity_key=BLOB,
+                registry_id=REGISTRY_ID,
+                pair_date=PAIR_DATE,
+                secrets_creation_date=None,
+            ),
         ]
+        harness = self
 
         def _register_admin(
             _hass: Any,
@@ -68,26 +68,40 @@ class _Harness:
         ) -> None:
             self.registered[service] = (func, schema, supports_response)
 
-        async def _decrypt(
-            blob: bytes, version: int | None, **kwargs: Any
-        ) -> list[bytes]:
-            self.decrypt_calls.append({"blob": blob, "version": version, **kwargs})
-            return [EIK]
+        class _Decryptor:
+            """Read-only decryptor double: records the cache and every call."""
+
+            def __init__(self, cache: Any) -> None:
+                harness.decryptor_caches.append(cache)
+
+            async def decrypt(
+                self, blob: bytes, version: int | None = None, **kwargs: Any
+            ) -> list[bytes]:
+                harness.decrypt_calls.append(
+                    {"blob": blob, "version": version, **kwargs}
+                )
+                return [EIK]
 
         async def _fetch(**kwargs: Any) -> Any:
             self.fetch_calls.append(kwargs)
             raise ConnectionError("no network in tests")
 
         monkeypatch.setattr(services, "async_register_admin_service", _register_admin)
-        monkeypatch.setattr(services, "async_decrypt_identity_key", _decrypt)
+        monkeypatch.setattr(services, "ReadOnlyKeyDecryptor", _Decryptor)
         monkeypatch.setattr(services, "async_fetch_device_list", _fetch)
         monkeypatch.setattr(
             services, "async_get_clientsession", lambda _hass: self.session
         )
 
+        def _identities() -> list[Any]:
+            if self.identities_error is not None:
+                raise self.identities_error
+            return list(self.identities)
+
+        self.identities_error: Exception | None = None
         self.coordinator: Any = SimpleNamespace(
             get_device_display_name=lambda _id: "x",
-            get_active_device_identities=lambda: list(self.identities),
+            get_active_device_identities=_identities,
             cache=self.cache,
             _device_location_data={
                 DEVICE_ID: {
@@ -200,13 +214,25 @@ async def test_the_report_compares_the_resolver_with_the_records(
 
 
 @pytest.mark.asyncio
-async def test_the_resolver_is_asked_for_this_device_only(harness: _Harness) -> None:
+async def test_the_resolver_keys_are_derived_for_this_device_only(
+    harness: _Harness,
+) -> None:
+    """Without the resolver's key path, which may fetch or refresh a key.
+
+    The other device's identity carries a plaintext key; it must not reach
+    the report. This device's identity is decrypted the way the resolver
+    decrypts it: bound to the registry id, the MCU order not needed here.
+    """
     await harness.register()
-    await harness.handler(harness.call())
-    assert harness.resolver is not None
-    items, cache = harness.resolver.calls[0]
-    assert [item.canonical_id for item in items] == [f"account:{DEVICE_ID}"]
-    assert cache is harness.cache
+    report = await harness.handler(harness.call())
+    assert report["resolver"]["identity_keys"] == [fingerprint(EIK)]
+    assert fingerprint(OTHER_EIK) not in json.dumps(report)
+    assert harness.decrypt_calls[0] == {
+        "blob": BLOB,
+        "version": None,
+        "envelope_aad": REGISTRY_ID,
+        "flipped_first": False,
+    }
 
 
 @pytest.mark.asyncio
@@ -215,15 +241,13 @@ async def test_the_decryption_uses_the_entry_cache_and_the_google_id(
 ) -> None:
     await harness.register()
     await harness.handler(harness.call())
-    assert harness.decrypt_calls
-    for call in harness.decrypt_calls:
-        assert call == {
-            "blob": BLOB,
-            "version": call["version"],
-            "cache": harness.cache,
-            "canonical_id": DEVICE_ID,
-        }
-    assert [call["version"] for call in harness.decrypt_calls] == [3, None]
+    # One read-only decryptor per call, over the entry's token cache.
+    assert harness.decryptor_caches == [harness.cache]
+    source_calls = harness.decrypt_calls[1:]
+    assert source_calls == [
+        {"blob": BLOB, "version": 3, "envelope_aad": DEVICE_ID},
+        {"blob": BLOB, "version": None, "envelope_aad": DEVICE_ID},
+    ]
 
 
 @pytest.mark.asyncio
@@ -242,15 +266,14 @@ async def test_the_device_list_is_fetched_only_on_request(harness: _Harness) -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["no_resolver", "resolver_raises"])
+@pytest.mark.parametrize("failure", ["no_resolver", "identities_raise"])
 async def test_no_resolver_key_is_a_finding_not_an_error(
     harness: _Harness, failure: str
 ) -> None:
     if failure == "no_resolver":
         harness.hass.data[const.DOMAIN].pop(const.DATA_EID_RESOLVER)
     else:
-        assert harness.resolver is not None
-        harness.resolver.error = RuntimeError("owner key lookup failed")
+        harness.identities_error = RuntimeError("identities not readable")
     await harness.register()
     report = await harness.handler(harness.call())
 

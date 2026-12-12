@@ -25,32 +25,44 @@ Privacy (root ``AGENTS.md``, section 5): the report holds truth values,
 counts, lengths, UTC calendar dates and :func:`fingerprint` values, never a
 key, an EID, an address, an identifier or a name. Nothing here logs.
 
-Reads only: no record, row or anchor is written. The two functions that
-reach outside, :func:`async_decrypt_identity_key` and
-:func:`async_fetch_device_list`, go through the regular request paths, which
-may renew the owner key or the access token in the entry's token cache as
-any update does (``docs/FMDN.md``, section S14, "What it touches").
+Reads only: no record, row or anchor is written. Encrypted identity keys
+are decrypted by :class:`ReadOnlyKeyDecryptor`, which reads the owner key
+and the shared key from the entry's token cache once and sends no request,
+writes nothing and logs nothing; the regular retrieval is not used, because
+its failure path may clear cached keys, request EID information and take
+the poll cycle's refresh claim. The one function that reaches outside,
+:func:`async_fetch_device_list`, sends the request a poll sends, which may
+renew the access token in the entry's token cache as any update does
+(``docs/FMDN.md``, section S14, "What it touches").
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
+import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
+from cryptography.exceptions import InvalidTag
+
 from google.protobuf.message import DecodeError
 
+from .Auth.username_provider import username_string
 from .coordinator.helpers.identity import (
     extract_pair_date,
     extract_secrets_creation_date,
 )
+from .FMDNCrypto.mcu_utils import flip_bits, is_mcu_tracker
 from .FMDNCrypto.sha import calculate_truncated_sha256
+from .KeyBackup.cloud_key_decryptor import decrypt_eik
 from .NovaApi.ExecuteAction.LocateTracker.decrypt_locations import (
-    async_retrieve_identity_key,
+    _try_unwrap_aesgcm_envelope,
     rotated_identity_keys,
 )
 from .NovaApi.ListDevices.nbe_list_devices import async_request_device_list
@@ -91,6 +103,13 @@ _DERIVED_KEYS: Final[tuple[tuple[str, int, str], ...]] = (
 
 _UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
+# Token cache entries the decrypt path reads the two wrapping keys from, in
+# the order it reads them (``SpotApi/GetEidInfoForE2eeDevices/get_owner_key.py``
+# and ``KeyBackup/shared_key_retrieval.py``); ``{user}`` is the account name.
+_OWNER_KEY_ENTRIES: Final = ("owner_key_{user}", "owner_key")
+_SHARED_KEY_ENTRIES: Final = ("shared_key", "shared_key_{user}")
+_WRAPPING_KEY_LENGTH: Final = 32
+
 DecryptIdentityKey = Callable[[bytes, int | None], Awaitable[Sequence[bytes]]]
 FetchDeviceList = Callable[[], Awaitable[Any]]
 
@@ -115,11 +134,13 @@ def utc_date(seconds: object) -> str | None:
     """
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
         return None
+    if isinstance(seconds, float) and not math.isfinite(seconds):
+        return None
     if seconds <= 0:
         return None
     try:
         return (_UNIX_EPOCH + timedelta(seconds=int(seconds))).date().isoformat()
-    except OverflowError:
+    except (OverflowError, ValueError):
         return None
 
 
@@ -581,7 +602,7 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
         canonical_id: The device's Google id.
         registry_id: The device's Home Assistant device id.
         resolver_identities: The identities the resolver would use for the
-            device, with usable plaintext keys.
+            device, with usable plaintext keys (:func:`async_resolver_identities`).
         decrypt: Turns an encrypted identity key and its owner key version
             into the identity keys it decrypts to.
         fetch_device_list: If given, returns a fresh ``DevicesList``.
@@ -636,11 +657,14 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
         report["fresh_error"] = fresh_error
         # The rotated keys are decrypted along their chain from the keys the
         # fresh encrypted identity key decrypted to (docs/FMDN.md, S6.4).
+        # The chain is pure computation; it runs in a worker thread.
         rotated_keys: dict[bytes, bytes | None] | None = None
         if registration is not None:
             try:
                 rotated_keys = dict(
-                    rotated_identity_keys(registration, sources[-1].decrypted)
+                    await asyncio.to_thread(
+                        rotated_identity_keys, registration, sources[-1].decrypted
+                    )
                 )
             except Exception:  # noqa: BLE001 - reported as not decrypted
                 rotated_keys = {}
@@ -653,28 +677,239 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
     return report
 
 
-async def async_decrypt_identity_key(
-    blob: bytes,
-    owner_key_version: int | None,
-    *,
-    cache: Any,
-    canonical_id: str,
-) -> list[bytes]:
-    """Decrypt an encrypted identity key the way the decrypt path does.
+class OwnerKeyNotCachedError(LookupError):
+    """The entry's token cache holds no usable owner key, and nothing opened.
 
-    Runs the function the regular path uses (both bit-flip states, the
-    owner key and the shared key, the envelope form), so the result is what
-    a location response with this encrypted key would give. That function
-    keeps decrypted keys in memory under a hash of the encrypted key, which
-    cannot serve the key of another encrypted key.
+    The check does not fetch one: that is a request, and it writes the cache.
     """
-    registration = DeviceUpdate_pb2.DeviceRegistration()
-    registration.encryptedUserSecrets.encryptedIdentityKey = blob
-    if owner_key_version:
-        registration.encryptedUserSecrets.ownerKeyVersion = owner_key_version
-    return await async_retrieve_identity_key(
-        registration, cache=cache, device_id=canonical_id.rsplit(":", 1)[-1]
-    )
+
+
+class IdentityKeyNotDecryptedError(ValueError):
+    """No wrapping key opened the encrypted identity key in any form tried."""
+
+
+def _key_from_text(value: object) -> bytes | None:
+    """Return a 32-byte key stored as hex or base64 text, ``None`` otherwise.
+
+    The forms the owner key and shared key readers accept; a stored value in
+    another form is left alone here, where the regular readers would rewrite
+    or clear it.
+    """
+    if isinstance(value, Mapping):
+        value = value.get("key")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = "".join(value.split())
+    if text.lower().startswith("0x"):
+        text = text[2:]
+    try:
+        key = bytes.fromhex(text if len(text) % 2 == 0 else f"0{text}")
+    except ValueError:
+        padded = text + "=" * (-len(text) % 4)
+        try:
+            key = base64.urlsafe_b64decode(padded)
+        except (ValueError, binascii.Error):
+            try:
+                key = base64.b64decode(padded)
+            except (ValueError, binascii.Error):
+                return None
+    return key if len(key) == _WRAPPING_KEY_LENGTH else None
+
+
+def unwrap_identity_key(
+    blob: bytes,
+    wrapping_keys: Sequence[bytes],
+    *,
+    envelope_aad: str | None,
+    flipped_first: bool = False,
+) -> list[bytes]:
+    """Return every identity key ``blob`` opens to, in the order tried.
+
+    The forms the decrypt path tries: under each wrapping key, the blob as
+    stored and with every bit inverted (MCU trackers), each with
+    ``decrypt_eik`` and, where that fails authentication, as an AES-GCM
+    envelope bound to ``envelope_aad``. ``flipped_first`` tries the inverted
+    blob first, as the resolver does for an MCU tracker. Pure and
+    synchronous: the caller runs it in a worker thread.
+    """
+    keys: list[bytes] = []
+    flips = (True, False) if flipped_first else (False, True)
+    for wrapping_key in wrapping_keys:
+        for flip in flips:
+            candidate = flip_bits(blob, flip)
+            key: bytes | None
+            try:
+                key = decrypt_eik(wrapping_key, candidate)
+            except InvalidTag:
+                key = _try_unwrap_aesgcm_envelope(candidate, wrapping_key, envelope_aad)
+            except Exception:  # noqa: BLE001 - another form may still open it
+                key = None
+            if (
+                isinstance(key, (bytes, bytearray))
+                and len(key) == IDENTITY_KEY_LENGTH
+                and bytes(key) not in keys
+            ):
+                keys.append(bytes(key))
+    return keys
+
+
+@dataclass(frozen=True, slots=True)
+class _WrappingKeys:
+    """The owner key and the shared key as the token cache holds them."""
+
+    owner: bytes | None = field(repr=False)
+    shared: bytes | None = field(repr=False)
+
+
+class ReadOnlyKeyDecryptor:
+    """Decrypt encrypted identity keys for one check, without side effects.
+
+    The owner key and the shared key are read from the entry's token cache
+    once, on first use, through ``get`` alone: no forced refresh, no fetch of
+    a missing key, no write, no request for EID information, no refresh
+    claim, no owner key version register, no log record. Each distinct
+    encrypted key is decrypted once per check, in a worker thread. A key that
+    opens under neither wrapping key raises :class:`OwnerKeyNotCachedError`
+    or :class:`IdentityKeyNotDecryptedError`, whose class name the report
+    keeps.
+
+    The owner key version a record carries is not used to look up another
+    owner key: a tracker that needs a newer one than the cache holds does not
+    decrypt here, and ``owner_key_version`` in the report shows which it
+    needs.
+    """
+
+    def __init__(self, cache: Any) -> None:
+        """Remember the entry's token cache; nothing is read yet."""
+        self._cache = cache
+        self._wrapping_keys: _WrappingKeys | None = None
+        self._results: dict[tuple[bytes, str | None, bool], tuple[bytes, ...]] = {}
+
+    async def _read(self, names: Sequence[str], user: str | None) -> bytes | None:
+        for template in names:
+            if "{user}" in template and user is None:
+                continue
+            try:
+                value = await self._cache.get(template.format(user=user))
+            except Exception:  # noqa: BLE001 - an unreadable entry holds no key
+                continue
+            if (key := _key_from_text(value)) is not None:
+                return key
+        return None
+
+    async def _keys(self) -> _WrappingKeys:
+        if self._wrapping_keys is None:
+            user: str | None = None
+            try:
+                cached_user = await self._cache.get(username_string)
+            except Exception:  # noqa: BLE001 - no account name, legacy names only
+                cached_user = None
+            if isinstance(cached_user, str) and cached_user:
+                user = cached_user
+            self._wrapping_keys = _WrappingKeys(
+                owner=await self._read(_OWNER_KEY_ENTRIES, user),
+                shared=await self._read(_SHARED_KEY_ENTRIES, user),
+            )
+        return self._wrapping_keys
+
+    async def decrypt(
+        self,
+        blob: bytes,
+        owner_key_version: int | None = None,
+        *,
+        envelope_aad: str | None = None,
+        flipped_first: bool = False,
+    ) -> list[bytes]:
+        """Return the identity keys ``blob`` decrypts to; see the class.
+
+        ``owner_key_version`` is accepted for the :data:`DecryptIdentityKey`
+        signature and not used.
+        """
+        del owner_key_version  # see the docstring
+        wrapping = await self._keys()
+        memo_key = (bytes(blob), envelope_aad, flipped_first)
+        if memo_key not in self._results:
+            wrapping_keys = [
+                key for key in (wrapping.owner, wrapping.shared) if key is not None
+            ]
+            self._results[memo_key] = (
+                tuple(
+                    await asyncio.to_thread(
+                        unwrap_identity_key,
+                        bytes(blob),
+                        wrapping_keys,
+                        envelope_aad=envelope_aad,
+                        flipped_first=flipped_first,
+                    )
+                )
+                if wrapping_keys
+                else ()
+            )
+        keys = self._results[memo_key]
+        if keys:
+            return list(keys)
+        if wrapping.owner is None:
+            raise OwnerKeyNotCachedError
+        raise IdentityKeyNotDecryptedError
+
+
+def _field_of(item: Any, name: str) -> Any:
+    """Read ``name`` from an identity record or a mapping."""
+    if isinstance(item, Mapping):
+        return item.get(name)
+    return getattr(item, name, None)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolverIdentity:
+    """What the report reads of one identity the resolver would use."""
+
+    identity_key: bytes = field(repr=False)
+    pair_date: Any = None
+    secrets_creation_date: Any = None
+
+
+async def async_resolver_identities(
+    identities: Sequence[Any], decryptor: ReadOnlyKeyDecryptor
+) -> list[Any]:
+    """Return the identities the resolver would build, without its key path.
+
+    An identity that carries a plaintext key is used as it is, as the
+    resolver does. For one without, the resolver decrypts its encrypted key
+    with its own owner key lookup, which can fetch or refresh the owner key;
+    here the read-only decryptor stands in, with the resolver's choices: the
+    inverted blob first for an MCU tracker, the registry id as envelope AAD,
+    and the first key that opens. An identity that does not decrypt is left
+    out, as the resolver leaves it out.
+    """
+    result: list[Any] = []
+    for identity in identities:
+        if _field_of(identity, "identity_key") is not None:
+            result.append(identity)
+            continue
+        blob = _as_bytes(_field_of(identity, "encrypted_identity_key"))
+        if blob is None:
+            continue
+        registry_id = _field_of(identity, "registry_id")
+        try:
+            keys = await decryptor.decrypt(
+                blob,
+                envelope_aad=registry_id if isinstance(registry_id, str) else None,
+                flipped_first=is_mcu_tracker(
+                    device_type=_field_of(identity, "device_type"),
+                    fast_pair_model_id=_field_of(identity, "fast_pair_model_id"),
+                ),
+            )
+        except Exception:  # noqa: BLE001 - not decrypted: left out
+            continue
+        result.append(
+            ResolverIdentity(
+                identity_key=keys[0],
+                pair_date=_field_of(identity, "pair_date"),
+                secrets_creation_date=_field_of(identity, "secrets_creation_date"),
+            )
+        )
+    return result
 
 
 async def async_fetch_device_list(*, session: Any, cache: Any) -> Any:
