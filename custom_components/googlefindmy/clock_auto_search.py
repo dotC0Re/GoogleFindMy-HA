@@ -7,12 +7,19 @@ Somebody has to notice the tracker and call it. This module does the cheap
 part of that on its own and asks the user before the expensive part.
 
 The one event is ``pair_date``: Google reports a pairing date for a device
-that this installation has not seen for it and that is recent. A tracker that
-was provisioned anew does not have to restart its clock (``docs/FMDN.md``
-S3.3.1). A tracker that merely stops being matched raises nothing: a tracker
-that is at home but out of reach of every scanner looks the same, and
-advertisements that match no device are there whenever trackers of other
-accounts are in range, so neither tells a shifted clock apart.
+that is later than the latest one this installation has seen for it and that
+is recent. A tracker that was provisioned anew does not have to restart its
+clock (``docs/FMDN.md`` S3.3.1). An earlier date never replaces the latest
+one, so a date that goes back and forth (the coordinator falls back to
+another date while the pairing date is missing) raises nothing again. On the
+first start nothing is remembered yet, so every device with a pairing date
+from the last ``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S`` raises an event. A tracker
+that merely stops being matched raises nothing: a tracker that is at home but
+out of reach of every scanner looks the same, and advertisements that match
+no device are there whenever trackers of other accounts are in range, so
+neither tells a shifted clock apart. A phone raises nothing either
+(``_advertises_fmdn``): it is at home by its own reports but never heard as
+an FMDN frame.
 
 An event is not a search yet. It waits, in this order:
 
@@ -24,7 +31,13 @@ An event is not a search yet. It waits, in this order:
    heard meanwhile; its event waits for the return.
 3. for advertisements that matched no device. Without them a search has
    nothing to compare.
-4. for a running search to end. One search runs at a time.
+4. for a running search to end. One search runs at a time, in the
+   resolver: while it runs, the action reports ``busy``, and an automatic
+   search waits for a search of the action.
+
+A search that does not run (an error, no pairing date or key, no targets any
+more) is tried again after ``AUTO_SEARCH_DEFER_BACKOFF_S``, doubled with each
+further attempt up to ``AUTO_SEARCH_DEFER_BACKOFF_MAX_S``.
 
 Then the short search runs: ``AUTO_SEARCH_SHORT_BUDGET_S`` seconds of wall
 time, outwards from the expectation and from the stored clock anchors of all
@@ -45,8 +58,10 @@ back to the request, with the issue still open. A full search that covered
 the whole counter and found nothing is a finding: the issue then says that
 neither key nor clock fit, and its fix flow offers exactly one more full
 search. One that ran out of time is none: the request stands. Nothing
-repeats a search on its own. The issues and both stores go with the last
-config entry (``async_remove_clock_search_data``).
+repeats a search on its own. A full search holds the resolver's search lock
+for up to its whole budget, so the action reports ``busy`` meanwhile. The
+issues and both stores go with the last config entry
+(``async_remove_clock_search_data``); an ignored entry does not count.
 
 All times here (``created``, ``pair_date``, ``observed_at``, ``last_seen``)
 are wall-clock Unix seconds; budgets and waits are seconds of wall time, not
@@ -56,9 +71,12 @@ No event waits for ever. A ``pair_date`` event waits for as long as its
 pairing date would still raise it (``AUTO_SEARCH_PAIR_DATE_MAX_AGE_S`` after
 that date) and is then dropped without a log record above DEBUG and without
 a repair issue. A match, by a search or by the regular lookup, closes the
-event and its issue; so does the device leaving the registry. What is
-remembered per device, the pairing date last seen and the open event, is kept
-in a store of its own so that a restart neither repeats nor loses an event.
+event and its issue; so does the device leaving the registry, turning out to
+be a phone, or the option below switched off. A search that runs for an
+event that ends is cancelled, and so is one whose event a new pairing date
+replaces. What is remembered per device, the latest pairing date seen and the
+open event, is kept in a store of its own so that a restart neither repeats
+nor loses an event.
 
 The start of a search writes one INFO record (device id, short or full,
 targets, budget), a match one WARNING record, a search without a match one
@@ -70,7 +88,8 @@ Limits, stated because they follow from what the module can know:
   for a device (the default) no fresh own report arrives unless something
   else locates the device, and its ``pair_date`` event waits and expires.
 * The config entry option ``automatic_clock_search`` (on by default) switches
-  the events of that entry's devices off. The action is not affected.
+  the events of that entry's devices off: none is raised, and open or failed
+  ones are dropped with their repair issue. The action is not affected.
 
 Log records name a device by its Home Assistant device id only, never by its
 name, an EID, an address or key material.
