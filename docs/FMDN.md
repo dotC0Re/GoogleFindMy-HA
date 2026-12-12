@@ -270,6 +270,14 @@ The specification defines the labels `0x01` to `0x03` for the short keys of S1.2
 
 **Measured:** In the paper’s reconstruction, owner-device location report encryption uses **SHA-256(EIK)** to derive a 32-byte key and then **AES-GCM** with a 12-byte IV and 128-bit tag (for owner location reporting). (Böttger et al., 2025). ([Pet Symposium][1])
 
+### S6.4 Rotated identity keys (Implemented; observed on two trackers)
+
+**Observed (two trackers of one account, 2026-12-12):** the own reports of a tracker stopped decrypting with the identity key in `encryptedUserSecrets`, while fresh own reports kept arriving and every other tracker of the account decrypted. For both, `DeviceRegistration.keyRotationInformation` (field 29, S8.4) listed one rotated encrypted identity key (60 bytes), created on the day the reports stopped; its rotation request date lay a month earlier. `encryptedUserSecrets` still held the key from pairing, and the derived keys stored in the registration (S1.2) did not belong to it (`check_device_keys`, S14). Neither tracker had been reset or paired again. Why the rotation was requested is not known.
+
+**Implemented:** the location path decrypts each rotated key with the owner key, the way the paired key's 60-byte form is unwrapped (`async_rotated_identity_keys` in `decrypt_locations.py`), and appends it to the identity key candidates after the paired key. An own report is tried with the paired key first; a rotated key that opens it becomes the device's identity key, and every candidate reaches the coordinator's record, from which the resolver builds one identity per candidate, so the Bluetooth matching derives EIDs from the rotated key too. A rotated key that does not decrypt is left out, and a failure there does not touch the paired key's path: the full retrieval (`async_retrieve_identity_key`) is not used for it, because after a failure it may clear cached account keys.
+
+**Not confirmed:** that a rotated key is the one a tracker runs on after the rotation. The field names come from a reverse-engineered schema (S8.4).
+
 ---
 
 ## S7. Unwanted-Tracking Protections (UT / DULT) `⟦UT_PROTECTION⟧`
@@ -568,7 +576,7 @@ For every source that carries an encrypted identity key the check decrypts it th
 * `consistent`: `identity_key` (one key is common to the resolver and every source that yields one), `encrypted_identity_key`, `encrypted_account_key`, `pair_date`, `secrets_creation_date` (the sources that hold a value all hold the same).
 * With `refresh`: `fresh_error` (`null`, `device_not_listed`, `no_registration` or the class name of what the fetch raised) and `registration`:
   * `derived_keys.recovery_key`, `.ring_key`, `.unwanted_tracking_key`: `stored_length` and `matches`. The specification derives the three from the identity key (`SHA256(EIK || 0x01)`, `|| 0x02`, `|| 0x03`, first 8 bytes, S1.2) and has them stored in the backend; `matches` says whether the stored value is the one the decrypted identity key yields.
-  * `key_rotation`: `present`, `length`, `parsed`, `rotation_needed` and `rotated_keys` (per entry `encrypted_key_length`, `creation_date`, `rotation_request_date`), read from `DeviceRegistration.keyRotationInformation` (field 29).
+  * `key_rotation`: `present`, `length`, `parsed`, `rotation_needed` and `rotated_keys` (per entry `encrypted_key_length`, `creation_date`, `rotation_request_date`, and from the action also `decrypted`, `fingerprint` and `derived_keys`), read from `DeviceRegistration.keyRotationInformation` (field 29). The action decrypts each rotated key the way the location path does (S6.4); `derived_keys` compares the stored derived keys with those of that rotated key alone.
   * `is_shared`, `encrypted_with_shared_secret`, `previous_key_date`, `first_secrets_creation_date`.
 
 Every truth value is `null` where there is nothing to compare: fewer than two holders, no key on one side, nothing stored, or a stored value of another length. `null` is not `false`.
@@ -583,7 +591,8 @@ Every truth value is `null` where there is nothing to compare: fewer than two ho
 | `registration.derived_keys.*.matches: true` for all three | Google's record agrees with itself: the decrypted identity key is the one the stored ring, recovery and unwanted tracking protection keys were derived from. If the tracker is still matched at no clock (S3.3.1) and rejects the ring key (`read_beacon_state`, S13: `eik_matches: false`), the tracker runs on another identity key than Google stores |
 | `registration.derived_keys.*.matches: false` | The integration decrypts another key than the one Google derived the stored keys from: a wrong bit-flip state or a key that was rotated |
 | `matches: null` with `stored_length: 0` | The device list does not carry the derived keys for this device; the comparison cannot be made |
-| `registration.key_rotation.rotated_keys` not empty | Google lists earlier identity keys for the device. The integration does not read them |
+| `registration.key_rotation.rotated_keys` not empty | Google lists rotated identity keys for the device. The location path tries each one that decrypts after the key from pairing (S6.4) |
+| `rotated_keys[].derived_keys.*.matches: true` for all three | The stored derived keys belong to that rotated key, not to the key in `encryptedUserSecrets` |
 | `decrypt_error` set | The encrypted key could not be decrypted now; the class names the layer (section "Owner-key error taxonomy" in the root `AGENTS.md`) |
 
 **Limits.** The field names and forms of `keyRotationInformation`, `previousEikDate` and `firstSecretsCreationDate` are taken from a reverse-engineered schema and confirmed by no observation; a blob that does not parse is reported as `parsed: false`, and a date is the field read as a `Time`, not a confirmed meaning. Whether the device list returns the three derived keys for a given tracker is not measured. The check cannot see what the tracker itself holds; that is S13.

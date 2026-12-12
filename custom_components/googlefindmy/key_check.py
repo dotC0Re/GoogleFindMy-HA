@@ -51,6 +51,7 @@ from .coordinator.helpers.identity import (
 from .FMDNCrypto.sha import calculate_truncated_sha256
 from .NovaApi.ExecuteAction.LocateTracker.decrypt_locations import (
     async_retrieve_identity_key,
+    rotated_encrypted_identity_keys,
 )
 from .NovaApi.ListDevices.nbe_list_devices import async_request_device_list
 from .ProtoDecoders import Common_pb2, DeviceUpdate_pb2
@@ -92,6 +93,7 @@ _UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 DecryptIdentityKey = Callable[[bytes, int | None], Awaitable[Sequence[bytes]]]
 FetchDeviceList = Callable[[], Awaitable[Any]]
+UnwrapIdentityKey = Callable[[bytes], Awaitable[bytes | None]]
 
 
 def fingerprint(value: bytes) -> str:
@@ -301,12 +303,19 @@ def _derived_keys_report(registration: Any, keys: Sequence[bytes]) -> dict[str, 
     return report
 
 
-def _key_rotation_report(registration: Any) -> dict[str, Any]:
+def _key_rotation_report(
+    registration: Any, rotated_keys: Mapping[bytes, bytes | None] | None = None
+) -> dict[str, Any]:
     """Describe ``keyRotationInformation`` by counts, lengths and dates.
 
-    The field and its form are taken from a reverse-engineered schema and
-    not confirmed by an observation, so a blob that does not parse is
-    reported as such instead of being guessed at.
+    The field and its form are taken from a reverse-engineered schema, so a
+    blob that does not parse is reported as such instead of being guessed
+    at. ``rotated_keys`` maps each rotated encrypted key to the identity key
+    it decrypted to (``None``: it did not); without it nothing is decrypted
+    and the entries carry no ``decrypted``, ``fingerprint`` or
+    ``derived_keys``. ``derived_keys`` compares the registration's stored
+    derived keys with those of the rotated key alone, which tells which of
+    the keys Google holds the tracker was last set up with.
     """
     blob = _as_bytes(getattr(registration, "keyRotationInformation", None))
     report: dict[str, Any] = {
@@ -326,8 +335,9 @@ def _key_rotation_report(registration: Any) -> dict[str, Any]:
         return report
     report["parsed"] = True
     report["rotation_needed"] = bool(message.keyRotationNeeded)
-    report["rotated_keys"] = [
-        {
+    entries: list[dict[str, Any]] = []
+    for entry in message.rotatedEIKs:
+        item: dict[str, Any] = {
             "encrypted_key_length": len(entry.encryptedEIK),
             "creation_date": utc_date(
                 entry.creationDate.seconds if entry.HasField("creationDate") else 0
@@ -338,15 +348,27 @@ def _key_rotation_report(registration: Any) -> dict[str, Any]:
                 else 0
             ),
         }
-        for entry in message.rotatedEIKs
-    ]
+        if rotated_keys is not None:
+            key = rotated_keys.get(bytes(entry.encryptedEIK))
+            item["decrypted"] = key is not None
+            item["fingerprint"] = fingerprint(key) if key is not None else None
+            item["derived_keys"] = (
+                _derived_keys_report(registration, [key]) if key is not None else None
+            )
+        entries.append(item)
+    report["rotated_keys"] = entries
     return report
 
 
-def registration_report(registration: Any, keys: Sequence[bytes]) -> dict[str, Any]:
+def registration_report(
+    registration: Any,
+    keys: Sequence[bytes],
+    rotated_keys: Mapping[bytes, bytes | None] | None = None,
+) -> dict[str, Any]:
     """Describe a fresh registration beyond what every source holds.
 
-    ``keys`` are the identity keys its encrypted identity key decrypted to.
+    ``keys`` are the identity keys its encrypted identity key decrypted to;
+    ``rotated_keys`` is described in :func:`_key_rotation_report`.
     """
     secrets = registration.encryptedUserSecrets
     return {
@@ -357,7 +379,7 @@ def registration_report(registration: Any, keys: Sequence[bytes]) -> dict[str, A
             _time_seconds(registration.firstSecretsCreationDate)
         ),
         "derived_keys": _derived_keys_report(registration, keys),
-        "key_rotation": _key_rotation_report(registration),
+        "key_rotation": _key_rotation_report(registration, rotated_keys),
     }
 
 
@@ -550,6 +572,7 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
     resolver_identities: Sequence[Any],
     decrypt: DecryptIdentityKey,
     fetch_device_list: FetchDeviceList | None = None,
+    unwrap: UnwrapIdentityKey | None = None,
 ) -> dict[str, Any]:
     """Compare the key material of one tracker across its sources.
 
@@ -565,6 +588,10 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
         decrypt: Turns an encrypted identity key and its owner key version
             into the identity keys it decrypts to.
         fetch_device_list: If given, returns a fresh ``DevicesList``.
+        unwrap: If given, decrypts one rotated encrypted identity key of the
+            fresh registration, ``None`` when it does not decrypt. It must
+            have no side effects, unlike ``decrypt``, whose regular path may
+            clear cached account keys after a failure.
 
     Returns:
         The report; see ``docs/FMDN.md``, section S14.
@@ -614,9 +641,23 @@ async def async_check_device_keys(  # noqa: PLR0913 - the collaborators of one c
     )
     if fetch_device_list is not None:
         report["fresh_error"] = fresh_error
+        rotated_keys: dict[bytes, bytes | None] | None = None
+        if registration is not None and unwrap is not None:
+            rotated_keys = {}
+            for blob in rotated_encrypted_identity_keys(registration):
+                try:
+                    async with asyncio.timeout(STEP_TIMEOUT_S):
+                        key = await unwrap(blob)
+                except Exception:  # noqa: BLE001 - reported as not decrypted
+                    key = None
+                rotated_keys[blob] = (
+                    bytes(key)
+                    if key is not None and len(key) == IDENTITY_KEY_LENGTH
+                    else None
+                )
         # ``sources[-1]`` is the fresh source, appended last above.
         report["registration"] = (
-            registration_report(registration, sources[-1].decrypted)
+            registration_report(registration, sources[-1].decrypted, rotated_keys)
             if registration is not None
             else None
         )

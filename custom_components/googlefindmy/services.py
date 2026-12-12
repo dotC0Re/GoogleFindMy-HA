@@ -97,6 +97,9 @@ from .key_check import (
     async_fetch_device_list,
 )
 from .map_view import _is_map_view_enabled_for_entry
+from .NovaApi.ExecuteAction.LocateTracker.decrypt_locations import (
+    async_unwrap_identity_key,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2062,6 +2065,13 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
                 blob, owner_key_version, cache=cache, canonical_id=canonical_id
             )
 
+        async def _unwrap(blob: bytes) -> bytes | None:
+            if cache is None:
+                return None
+            return await async_unwrap_identity_key(
+                blob, cache=cache, device_id=canonical_id.rsplit(":", 1)[-1]
+            )
+
         async def _fetch() -> Any:
             return await async_fetch_device_list(
                 session=async_get_clientsession(hass), cache=cache
@@ -2077,6 +2087,7 @@ async def async_register_services(hass: HomeAssistant, ctx: dict[str, Any]) -> N
             resolver_identities=resolver_identities,
             decrypt=_decrypt,
             fetch_device_list=_fetch if call.data["refresh"] else None,
+            unwrap=_unwrap,
         )
 
     # ---- Actual service registrations (global; visible even without entries) ----

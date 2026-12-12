@@ -735,6 +735,65 @@ async def _unwrap_encrypted_identity_key(
     return bytes(decrypted_eik)
 
 
+def rotated_encrypted_identity_keys(device_registration: Any) -> list[bytes]:
+    """Return the encrypted identity keys listed as rotated for a tracker.
+
+    They are the ``encryptedEIK`` values of ``keyRotationInformation``
+    (field 29 of ``DeviceRegistration``, bytes holding a
+    ``KeyRotationInformation`` message). Field names and meaning come from a
+    reverse-engineered schema. Observed on two trackers: ``encryptedUserSecrets``
+    still held the identity key from pairing, and one rotated key was listed
+    here, created on the day the tracker's own reports stopped decrypting
+    with the key from pairing.
+
+    Returns an empty list when the field is absent, empty or does not parse;
+    nothing is guessed from a blob of another form.
+    """
+    blob = getattr(device_registration, "keyRotationInformation", None)
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        return []
+    message = _get_device_update_pb2().DeviceRegistration.KeyRotationInformation()
+    try:
+        message.ParseFromString(bytes(blob))
+    except Exception:  # noqa: BLE001 - a blob of another form is no key
+        return []
+    return [
+        bytes(entry.encryptedEIK) for entry in message.rotatedEIKs if entry.encryptedEIK
+    ]
+
+
+async def async_rotated_identity_keys(
+    device_registration: Any, *, cache: TokenCache, device_id: str | None = None
+) -> list[bytes]:
+    """Decrypt the rotated identity keys of a tracker with the owner key.
+
+    Uses the unwrap of the paired key's early path, which has no side
+    effects: a key that does not decrypt is left out. The full retrieval
+    (``async_retrieve_identity_key``) is deliberately not used, because on
+    failure it may clear cached account keys, which a reverse-engineered
+    field must never cause.
+    """
+    keys: list[bytes] = []
+    for blob in rotated_encrypted_identity_keys(device_registration):
+        key = await _unwrap_encrypted_identity_key(
+            blob, cache=cache, device_id=device_id
+        )
+        if key is not None and key not in keys:
+            keys.append(key)
+    return keys
+
+
+async def async_unwrap_identity_key(
+    blob: bytes, *, cache: TokenCache, device_id: str | None = None
+) -> bytes | None:
+    """Decrypt one 60-byte encrypted identity key with the owner key.
+
+    The side-effect-free unwrap of the early path, for callers outside this
+    module (the key check); ``None`` when it does not decrypt.
+    """
+    return await _unwrap_encrypted_identity_key(blob, cache=cache, device_id=device_id)
+
+
 def _status_name_safe(code: Any) -> str:
     """Safely get the string representation of an enum, with a robust fallback."""
     try:
@@ -1829,6 +1888,23 @@ async def async_decrypt_location_response_locations(  # noqa: PLR0912, PLR0915
             identity_key_candidates = retrieved_candidates
     else:
         identity_key_candidates = retrieved_candidates
+
+    # Rotated identity keys go after the paired key: they are only tried when
+    # it fails, and as candidates they reach the payload, so the Bluetooth
+    # matching derives EIDs from them too. A failure here must not cost the
+    # paired key's decryption, so it is logged and skipped.
+    try:
+        rotated_keys = await async_rotated_identity_keys(
+            device_registration, cache=cache, device_id=canonic_id
+        )
+    except Exception as exc:  # noqa: BLE001 - best effort, see above
+        _LOGGER.debug("Rotated identity keys skipped: %s", type(exc).__name__)
+        rotated_keys = []
+    added_rotated = [key for key in rotated_keys if key not in identity_key_candidates]
+    if added_rotated:
+        identity_key_candidates = [*identity_key_candidates, *added_rotated]
+        _LOGGER.debug("Added %d rotated identity key candidate(s)", len(added_rotated))
+
     identity_key = identity_key_candidates[0] if identity_key_candidates else None
     identity_key_bytes = bytes(identity_key) if identity_key is not None else None
     identity_key_candidate_bytes = [
