@@ -24,7 +24,10 @@ from custom_components.googlefindmy.key_check import (
     fingerprint,
     registration_report,
 )
-from custom_components.googlefindmy.KeyBackup.cloud_key_decryptor import encrypt_aes_gcm
+from custom_components.googlefindmy.KeyBackup.cloud_key_decryptor import (
+    decrypt_eik,
+    encrypt_aes_gcm,
+)
 from custom_components.googlefindmy.NovaApi.ExecuteAction.LocateTracker import (
     decrypt_locations,
 )
@@ -130,6 +133,66 @@ def test_a_chain_from_another_key_or_under_the_bare_key_yields_nothing() -> None
     )
     # A start key of another length is no identity key and is skipped.
     assert decrypt_locations.rotated_identity_keys(registration, [b"\x01" * 60]) == {}
+
+
+def test_a_48_byte_entry_is_no_rotated_key() -> None:
+    """Only the authenticated GCM form counts.
+
+    ``decrypt_eik`` reads 48 bytes as AES-CBC without a tag, which yields 32
+    bytes under any key; such an entry must not become a candidate.
+    """
+    unauthenticated = b"\x33" * 48
+    assert len(decrypt_eik(hashlib.sha256(PAIRED_KEY).digest(), unauthenticated)) == 32
+    first = _wrap(ROTATED_KEY, PAIRED_KEY)
+    registration = _registration(
+        (unauthenticated, DAY_ONE), (first, DAY_THREE), derived_from=ROTATED_KEY
+    )
+
+    assert decrypt_locations.rotated_identity_keys(registration, [PAIRED_KEY]) == {
+        first: ROTATED_KEY
+    }
+
+
+def test_an_entry_that_opens_under_no_key_does_not_end_the_chain() -> None:
+    first = _wrap(ROTATED_KEY, PAIRED_KEY)
+    junk = _wrap(b"\x77" * 32, UNRELATED_KEY)
+    second = _wrap(SECOND_ROTATED_KEY, ROTATED_KEY)
+    registration = _registration(
+        (first, DAY_ONE),
+        (junk, DAY_ONE + 86_400),
+        (second, DAY_THREE),
+        derived_from=SECOND_ROTATED_KEY,
+    )
+
+    keys = decrypt_locations.rotated_identity_keys(registration, [PAIRED_KEY])
+
+    assert keys == {first: ROTATED_KEY, second: SECOND_ROTATED_KEY}
+    assert list(keys.values()) == [ROTATED_KEY, SECOND_ROTATED_KEY]
+
+
+def test_a_newest_entry_without_a_date_is_found_and_stays_newest() -> None:
+    first = _wrap(ROTATED_KEY, PAIRED_KEY)
+    second = _wrap(SECOND_ROTATED_KEY, ROTATED_KEY)
+    # No creationDate reads as 0, which sorts before every dated entry.
+    registration = _registration(
+        (first, DAY_ONE), (second, 0), derived_from=SECOND_ROTATED_KEY
+    )
+
+    keys = decrypt_locations.rotated_identity_keys(registration, [PAIRED_KEY])
+
+    assert list(keys.values()) == [ROTATED_KEY, SECOND_ROTATED_KEY]
+
+
+def test_equal_dates_listed_newest_first_keep_the_chain_order() -> None:
+    first = _wrap(ROTATED_KEY, PAIRED_KEY)
+    second = _wrap(SECOND_ROTATED_KEY, ROTATED_KEY)
+    registration = _registration(
+        (second, DAY_ONE), (first, DAY_ONE), derived_from=SECOND_ROTATED_KEY
+    )
+
+    keys = decrypt_locations.rotated_identity_keys(registration, [PAIRED_KEY])
+
+    assert list(keys.values()) == [ROTATED_KEY, SECOND_ROTATED_KEY]
 
 
 def test_the_chain_starts_from_whichever_candidate_opens_it() -> None:

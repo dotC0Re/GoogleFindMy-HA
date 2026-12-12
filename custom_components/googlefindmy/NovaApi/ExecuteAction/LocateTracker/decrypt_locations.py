@@ -735,6 +735,31 @@ async def _unwrap_encrypted_identity_key(
     return bytes(decrypted_eik)
 
 
+def _rotated_key_entries(device_registration: Any) -> list[tuple[int, bytes]]:
+    """Return ``(creationDate seconds, encryptedEIK)`` of each rotation entry.
+
+    In the order the registration lists them; entries without an encrypted
+    key are left out, and a missing ``creationDate`` reads as 0. Empty when
+    ``keyRotationInformation`` is absent, empty or does not parse.
+    """
+    blob = getattr(device_registration, "keyRotationInformation", None)
+    if not isinstance(blob, (bytes, bytearray)) or not blob:
+        return []
+    message = _get_device_update_pb2().DeviceRegistration.KeyRotationInformation()
+    try:
+        message.ParseFromString(bytes(blob))
+    except Exception:  # noqa: BLE001 - a blob of another form is no key
+        return []
+    return [
+        (
+            entry.creationDate.seconds if entry.HasField("creationDate") else 0,
+            bytes(entry.encryptedEIK),
+        )
+        for entry in message.rotatedEIKs
+        if entry.encryptedEIK
+    ]
+
+
 def rotated_encrypted_identity_keys(device_registration: Any) -> list[bytes]:
     """Return a tracker's rotated encrypted identity keys, oldest first.
 
@@ -747,23 +772,28 @@ def rotated_encrypted_identity_keys(device_registration: Any) -> list[bytes]:
     Returns an empty list when the field is absent, empty or does not parse;
     nothing is guessed from a blob of another form.
     """
-    blob = getattr(device_registration, "keyRotationInformation", None)
-    if not isinstance(blob, (bytes, bytearray)) or not blob:
-        return []
-    message = _get_device_update_pb2().DeviceRegistration.KeyRotationInformation()
-    try:
-        message.ParseFromString(bytes(blob))
-    except Exception:  # noqa: BLE001 - a blob of another form is no key
-        return []
-    entries = [
-        (
-            entry.creationDate.seconds if entry.HasField("creationDate") else 0,
-            bytes(entry.encryptedEIK),
-        )
-        for entry in message.rotatedEIKs
-        if entry.encryptedEIK
-    ]
+    entries = _rotated_key_entries(device_registration)
     return [encrypted for _created, encrypted in sorted(entries, key=lambda e: e[0])]
+
+
+def _decrypt_rotated_identity_key(
+    previous_key: bytes, encrypted: bytes
+) -> bytes | None:
+    """Open one rotated key under SHA-256 of ``previous_key``, or ``None``.
+
+    Only the AES-GCM form is accepted (12-byte IV, 32-byte key, 16-byte tag:
+    60 bytes). ``decrypt_eik`` would also take a 48-byte blob as unauthenticated
+    AES-CBC, which "decrypts" under any key and would hand back noise as a key.
+    """
+    if len(encrypted) != EIK_GCM_TOTAL_LEN:
+        return None
+    try:
+        key = decrypt_aes_gcm(hashlib.sha256(previous_key).digest(), encrypted)
+    except (InvalidTag, ValueError):
+        return None
+    if not isinstance(key, (bytes, bytearray)) or len(key) != _EIK_LEN:
+        return None
+    return bytes(key)
 
 
 def rotated_identity_keys(
@@ -771,35 +801,61 @@ def rotated_identity_keys(
 ) -> dict[bytes, bytes]:
     """Decrypt a tracker's rotated identity keys along their chain.
 
-    Each rotated key is encrypted like the key from pairing (``decrypt_eik``),
-    but under SHA-256 of the identity key before it instead of the owner key,
-    so every holder of the previous key can follow a rotation; the scheme is
-    the one leonboe1/Spot implements (``LocalFindMyDevice.swift``). The chain
-    starts at each 32-byte key of ``paired_keys`` in turn and runs through the
-    rotated keys oldest first; it ends at the first key that does not
-    decrypt.
+    Each rotated key is encrypted with AES-GCM like the key from pairing, but
+    under SHA-256 of the identity key before it instead of the owner key, so
+    every holder of the previous key can follow a rotation; the scheme is the
+    one leonboe1/Spot implements (``LocalFindMyDevice.swift``).
+
+    The chain is followed without trusting the listing order or the dates:
+    the known keys start as the 32-byte keys of ``paired_keys``, and every
+    entry not yet decrypted is tried under SHA-256 of each key that became
+    known in the previous round, until a round opens nothing new. An entry
+    that opens under no key (another form, another chain, damaged) costs
+    only itself; it neither ends the chain nor hides the entries after it.
 
     Returns each rotated encrypted key that decrypted, mapped to its identity
-    key, in chain order. Pure computation: no request, no cache, no log.
+    key, oldest first: by the number of rotations from a key of
+    ``paired_keys``, then by ``creationDate``, then by listing order. A key
+    can only be opened by the key before it, so the step count is the one
+    order the cryptography proves; the dates only order keys of equal depth,
+    and an entry without a date cannot be mistaken for the oldest of a chain.
+    Pure computation: no request, no cache, no log.
     """
-    encrypted_keys = rotated_encrypted_identity_keys(device_registration)
-    keys: dict[bytes, bytes] = {}
-    if not encrypted_keys:
-        return keys
-    for paired in paired_keys:
-        previous = bytes(paired)
-        if len(previous) != _EIK_LEN:
-            continue
-        for encrypted in encrypted_keys:
-            try:
-                key = decrypt_eik(hashlib.sha256(previous).digest(), encrypted)
-            except Exception:  # noqa: BLE001 - not this chain
+    entries = [
+        (created, index, encrypted)
+        for index, (created, encrypted) in enumerate(
+            _rotated_key_entries(device_registration)
+        )
+        if len(encrypted) == EIK_GCM_TOTAL_LEN
+    ]
+    found: dict[bytes, tuple[tuple[int, int, int], bytes]] = {}
+    known = list(
+        dict.fromkeys(bytes(key) for key in paired_keys if len(key) == _EIK_LEN)
+    )
+    frontier = list(known)
+    depth = 0
+    while frontier and len(found) < len(entries):
+        depth += 1
+        opened: list[bytes] = []
+        for created, index, encrypted in entries:
+            if encrypted in found:
+                continue
+            for previous in frontier:
+                key = _decrypt_rotated_identity_key(previous, encrypted)
+                if key is None:
+                    continue
+                found[encrypted] = ((depth, created, index), key)
+                if key not in known:
+                    known.append(key)
+                    opened.append(key)
                 break
-            if not isinstance(key, (bytes, bytearray)) or len(key) != _EIK_LEN:
-                break
-            keys.setdefault(encrypted, bytes(key))
-            previous = bytes(key)
-    return keys
+        frontier = opened
+    return {
+        encrypted: key
+        for encrypted, (_order, key) in sorted(
+            found.items(), key=lambda item: item[1][0]
+        )
+    }
 
 
 def _status_name_safe(code: Any) -> str:
