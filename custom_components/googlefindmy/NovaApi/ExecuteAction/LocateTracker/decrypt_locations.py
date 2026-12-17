@@ -877,7 +877,7 @@ def rotated_identity_keys(
 
 # The keys the specification derives from the identity key, by the byte it
 # appends before hashing, and the registration field each is stored in
-# (``docs/FMDN.md``, S1.2 and S14).
+# (``docs/FMDN.md``, S1.2).
 _DERIVED_KEY_FIELDS: tuple[tuple[int, str], ...] = (
     (0x01, "recoveryKey"),
     (0x02, "ringKey"),

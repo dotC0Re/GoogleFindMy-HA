@@ -3,19 +3,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import voluptuous as vol
-from homeassistant.core import ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.googlefindmy import const, services
 from custom_components.googlefindmy.key_check import fingerprint
 from tests.helpers.config_entries_stub import make_config_entry
-from tests.helpers.service_doubles import FakeServiceRegistry
+from tests.helpers.service_doubles import FakeServiceCall, FakeServiceRegistry
 
 # Arbitrary test bytes, no real key material.
 EIK = bytes(range(32))
@@ -37,13 +37,14 @@ class _Harness:
     """Registers the services against doubles and exposes the key check handler."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.registered: dict[str, tuple[Any, Any, Any]] = {}
         self.resolver: _Resolver | None = _Resolver()
         self.cache = object()
         self.session = object()
         self.decrypt_calls: list[dict[str, Any]] = []
         self.decryptor_caches: list[Any] = []
         self.fetch_calls: list[dict[str, Any]] = []
+        self.undecryptable: dict[bytes, Exception] = {}
+        self.hanging: set[bytes] = set()
         self.identities = [
             SimpleNamespace(canonical_id="account:other", identity_key=OTHER_EIK),
             SimpleNamespace(
@@ -53,20 +54,10 @@ class _Harness:
                 registry_id=REGISTRY_ID,
                 pair_date=PAIR_DATE,
                 secrets_creation_date=None,
+                owner_key_version=4,
             ),
         ]
         harness = self
-
-        def _register_admin(
-            _hass: Any,
-            _domain: str,
-            service: str,
-            func: Any,
-            schema: Any = None,
-            supports_response: Any = SupportsResponse.NONE,
-            **_kwargs: Any,
-        ) -> None:
-            self.registered[service] = (func, schema, supports_response)
 
         class _Decryptor:
             """Read-only decryptor double: records the cache and every call."""
@@ -80,13 +71,16 @@ class _Harness:
                 harness.decrypt_calls.append(
                     {"blob": blob, "version": version, **kwargs}
                 )
+                if blob in harness.undecryptable:
+                    raise harness.undecryptable[blob]
+                if blob in harness.hanging:
+                    await asyncio.Event().wait()
                 return [EIK]
 
         async def _fetch(**kwargs: Any) -> Any:
             self.fetch_calls.append(kwargs)
             raise ConnectionError("no network in tests")
 
-        monkeypatch.setattr(services, "async_register_admin_service", _register_admin)
         monkeypatch.setattr(services, "ReadOnlyKeyDecryptor", _Decryptor)
         monkeypatch.setattr(services, "async_fetch_device_list", _fetch)
         monkeypatch.setattr(
@@ -147,12 +141,19 @@ class _Harness:
         await services.async_register_services(self.hass, self.ctx)
 
     @property
-    def handler(self) -> Any:
-        return self.registered[services.SERVICE_CHECK_DEVICE_KEYS][0]
+    def key(self) -> tuple[str, str]:
+        return (const.DOMAIN, services.SERVICE_CHECK_DEVICE_KEYS)
 
-    def call(self, **data: Any) -> ServiceCall:
-        schema = self.registered[services.SERVICE_CHECK_DEVICE_KEYS][1]
-        return ServiceCall(data=schema({"device_id": DEVICE_ID, **data}))
+    @property
+    def handler(self) -> Any:
+        return self.hass.services.handlers[self.key]
+
+    @property
+    def schema(self) -> Any:
+        return self.hass.services.schemas[self.key]
+
+    def call(self, **data: Any) -> FakeServiceCall:
+        return FakeServiceCall(data=self.schema({"device_id": DEVICE_ID, **data}))
 
 
 @pytest.fixture
@@ -161,16 +162,15 @@ def harness(monkeypatch: pytest.MonkeyPatch) -> _Harness:
 
 
 @pytest.mark.asyncio
-async def test_registered_through_the_admin_helper_with_a_required_response(
-    harness: _Harness,
-) -> None:
+async def test_registered_through_the_admin_helper(harness: _Harness) -> None:
+    """Every caller must be an administrator.
+
+    The shared registry double does not keep ``supports_response``; the
+    response-only registration and the rejection of other users are asserted
+    under real Home Assistant modules in ``tests/test_services_permissions.py``.
+    """
     await harness.register()
-    _func, _schema, support = harness.registered[services.SERVICE_CHECK_DEVICE_KEYS]
-    assert support is SupportsResponse.ONLY
-    # Not through the plain registry: every caller must be an administrator.
-    assert services.SERVICE_CHECK_DEVICE_KEYS not in {
-        service for _domain, service in harness.hass.services.handlers
-    }
+    assert harness.key in harness.hass.services.admin_services
 
 
 @pytest.mark.asyncio
@@ -178,7 +178,7 @@ async def test_the_schema_requires_a_device_and_defaults_to_no_refresh(
     harness: _Harness,
 ) -> None:
     await harness.register()
-    schema = harness.registered[services.SERVICE_CHECK_DEVICE_KEYS][1]
+    schema = harness.schema
     assert schema({"device_id": "d"}) == {"device_id": "d", "refresh": False}
     assert schema({"device_id": "d", "refresh": True})["refresh"] is True
     with pytest.raises(vol.Invalid):
@@ -229,7 +229,7 @@ async def test_the_resolver_keys_are_derived_for_this_device_only(
     assert fingerprint(OTHER_EIK) not in json.dumps(report)
     assert harness.decrypt_calls[0] == {
         "blob": BLOB,
-        "version": None,
+        "version": 4,
         "envelope_aad": REGISTRY_ID,
         "flipped_first": False,
     }
@@ -343,3 +343,56 @@ async def test_an_unknown_device_is_a_translated_error(harness: _Harness) -> Non
         await harness.handler(harness.call(device_id="nope"))
     assert raised.value.translation_key == "device_not_found"
     assert harness.decrypt_calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_report_names_the_identities_the_resolver_left_out(
+    harness: _Harness,
+) -> None:
+    from custom_components.googlefindmy import key_check
+
+    gap_blob = b"\xb3" * 60
+    harness.identities.append(
+        SimpleNamespace(
+            canonical_id=f"account:{DEVICE_ID}",
+            identity_key=None,
+            encrypted_identity_key=gap_blob,
+            registry_id=REGISTRY_ID,
+            owner_key_version=5,
+        )
+    )
+    harness.undecryptable[gap_blob] = key_check.OwnerKeyVersionGapError()
+    await harness.register()
+    report = await harness.handler(harness.call())
+    assert report["resolver"]["identity_keys"] == [fingerprint(EIK)]
+    assert report["resolver"]["not_decrypted"] == ["OwnerKeyVersionGapError"]
+    assert report["resolver"]["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_not_decrypted_stays_empty_when_the_resolver_fails(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step that timed out lists nothing, even what it had left out."""
+    from custom_components.googlefindmy import key_check
+
+    hanging_blob = b"\xb4" * 60
+    harness.identities.append(
+        SimpleNamespace(
+            canonical_id=f"account:{DEVICE_ID}",
+            identity_key=None,
+            encrypted_identity_key=hanging_blob,
+            registry_id=REGISTRY_ID,
+            owner_key_version=4,
+        )
+    )
+    harness.undecryptable[BLOB] = key_check.OwnerKeyVersionGapError()
+    harness.hanging.add(hanging_blob)
+    monkeypatch.setattr(services, "_CHECK_DEVICE_KEYS_RESOLVER_TIMEOUT_S", 0.05)
+    await harness.register()
+    report = await harness.handler(harness.call())
+    # The derivation left BLOB out before it ran into the time limit.
+    resolver_blobs = [call["blob"] for call in harness.decrypt_calls]
+    assert resolver_blobs[:2] == [BLOB, hanging_blob]
+    assert report["resolver"]["error"] == "TimeoutError"
+    assert report["resolver"]["not_decrypted"] == []
