@@ -10,8 +10,11 @@ The one event is ``pair_date``: Google reports a pairing date for a device
 that is later than the latest one this installation has seen for it and that
 is recent. A tracker that was provisioned anew does not have to restart its
 clock (``docs/FMDN.md`` S3.3.1). An earlier date never replaces the latest
-one, so a date that goes back and forth (the coordinator falls back to
-another date while the pairing date is missing) raises nothing again. A
+one, so a date that goes back and forth (the sources of a pairing date can
+disagree for a moment) raises nothing again. The anchor date the
+coordinator puts in place of a missing pairing date
+(``DeviceIdentity.pair_date_is_fallback``) is no date the device reported:
+it is neither remembered nor an event. A
 date is remembered only while the option is on for the device's config
 entry: on the first start with the option, and after switching it on later,
 every device with a pairing date from the last
@@ -66,11 +69,17 @@ and the request is raised once it is reported at home
 
 Confirming (``async_request_retry``) requests the full search: the whole
 counter (``AUTO_SEARCH_COUNTER_WINDOWS``), compared only with advertisements
-heard at ``AUTO_SEARCH_NEAR_MIN_RSSI`` or stronger,
-so that trackers in other rooms drop out. It starts only once such an
-advertisement is heard and waits for one for ``AUTO_SEARCH_WAIT_LIMIT_S``;
-one that cannot start in time falls back to the request, with the issue
-still open. Which tracker sent that advertisement is not known: another
+heard at ``AUTO_SEARCH_NEAR_MIN_RSSI`` or stronger since the confirmation,
+so that trackers in other rooms and what was heard before the tracker was
+placed drop out. It starts ``AUTO_SEARCH_FULL_WAIT_S`` (one rotation and its
+jitter) after the confirmation at the earliest, once such an advertisement
+is heard, and waits for one for ``AUTO_SEARCH_WAIT_LIMIT_S``; one that
+cannot start in time falls back to the request, with the issue still open.
+While the requested search waits or runs, the issue says so (translation
+key ``beacon_clock_searching``), and its fix flow stops it
+(``async_cancel_request``): the issue goes back to what it was, a request or
+a finding, and a new confirmation requests the search again. Which tracker
+sent that advertisement is not known: another
 tracker near the scanner starts the search as well. A full search that
 covered the whole counter and found nothing is therefore a finding with a
 caveat: the issue says that no clock fits the advertisements heard close to
@@ -78,6 +87,14 @@ a scanner, and that the key or the clock may not fit only if the tracker lay
 there; its fix flow offers one more full search. One that ran out of time is
 none: the issue stays as it was, a request or a finding. Nothing
 repeats a search on its own.
+
+The search needs local Bluetooth resolution (``local_eid_resolution.py``):
+an instance exists only beside the resolver it calls. While no loaded
+account has resolution on, the end of every setup deletes the issues
+(``delete_clock_issues``) and keeps the events; the next instance raises
+the issue again of each request or finding that still stands
+(``_show_missing_issues``). A fix flow opened meanwhile names the option and
+closes its issue (``local_resolution_off``).
 
 How long a full search takes depends on the CPU and on the key series the
 resolver derives per window: every candidate identity key and, for a device
@@ -123,11 +140,17 @@ Limits, stated because they follow from what the module can know:
   else locates the device: the short search still runs, but a failed one
   raises no request, and the event expires with its pairing date.
 * The config entry option ``automatic_clock_search`` (off by default) switches
-  the events of that entry's devices on; off, none is raised, and open or
-  failed ones are dropped with their repair issue. It is off by default
+  the events of that entry's devices on; off, none is raised, open or failed
+  ones are dropped with their repair issue, and the pairing dates of the
+  entry's devices are forgotten (``_forget_switched_off_dates``), at the
+  next look and for the devices its refresh lists: switched off and on
+  again within one look is not seen. It is off by default
   because a short search without a match raises a repair issue for a
   tracker that may only have been out of range, which a user should opt
   into. The action is not affected.
+* A device that reports no pairing date of its own gets no automatic search:
+  the anchor date the coordinator uses in its place says nothing about a
+  provisioning. The action still searches it.
 
 Log records name a device by its Home Assistant device id only, never by its
 name, an EID, an address or key material.
@@ -158,6 +181,7 @@ from .const import (
     DOMAIN,
     ISSUE_BEACON_CLOCK_NEAR_SCANNER_KEY,
     ISSUE_BEACON_CLOCK_NOT_FOUND_KEY,
+    ISSUE_BEACON_CLOCK_SEARCHING_KEY,
     OPT_AUTOMATIC_CLOCK_SEARCH,
 )
 from .eid_clock_recovery import (
@@ -197,8 +221,10 @@ AUTO_SEARCH_WAIT_LIMIT_S: Final = 48 * 3600
 
 # The short search after a new pairing date, in seconds of wall time: a time,
 # not a number of counters, so that it costs about the same on every machine.
-# It reaches a clock near the expectation or near a stored anchor.
-AUTO_SEARCH_SHORT_BUDGET_S: Final = 30.0
+# It reaches a clock near the expectation or near a stored anchor. The search
+# rests as long as it works (``eid_clock_recovery._PAUSE_AFTER_S``), so half
+# of this is work: as much as the 30 seconds took before the rests grew.
+AUTO_SEARCH_SHORT_BUDGET_S: Final = 60.0
 
 # The full search on request covers the whole counter: this many rotation
 # windows. How long that takes depends on the CPU and on the number of key
@@ -211,9 +237,13 @@ AUTO_SEARCH_SHORT_BUDGET_S: Final = 30.0
 AUTO_SEARCH_COUNTER_WINDOWS: Final = (SEARCH_COUNTER_MAX + 1) // ROTATION_PERIOD
 AUTO_SEARCH_FULL_MIN_BUDGET_S: Final = 24 * 3600.0
 # Windows per second and key series where this machine's rate is not known
-# (no search of the event reported one): the rate measured with the pauses
-# on one small virtual machine (``docs/FMDN.md`` S3.3.1, "Cost").
-AUTO_SEARCH_REFERENCE_RATE: Final = 1140.0
+# (no search of the event reported one), for one small virtual machine with
+# the rests the search takes now: derived, not measured there. That machine
+# measured 1 140 with the shorter rests before, and the rests as long as the
+# work leave 0.518 of the rate the shorter ones left where both were measured
+# alternately with a busy event loop beside them (``docs/FMDN.md`` S3.3.1,
+# "Cost"); 1 140 x 0.518, rounded down.
+AUTO_SEARCH_REFERENCE_RATE: Final = 590.0
 AUTO_SEARCH_AHEAD_DAYS: Final = SEARCH_AHEAD_MAX_DAYS
 
 # A search that did not run (an error, no pairing date or key, no targets
@@ -227,6 +257,21 @@ AUTO_SEARCH_DEFER_BACKOFF_MAX_S: Final = 3600
 # was asked to place the tracker next to a scanner, so an advertisement of the
 # tracker is strong, while trackers in other rooms are mostly weaker.
 AUTO_SEARCH_NEAR_MIN_RSSI: Final = -70
+
+# The full search compares only advertisements heard since the confirmation,
+# and starts no earlier than one rotation period and its jitter after it: what
+# was heard before the tracker was placed may not come from it, and by then
+# the placed tracker has advertised under at least one EID of its own. A
+# tracker rotates 1 to ``AUTO_SEARCH_ROTATION_JITTER_S`` after the calculated
+# boundary (``docs/FMDN.md`` S3.2), so two rotations can lie up to one period
+# and 203 s apart, less than this wait; one period alone would miss the
+# tracker's next EID for about 3 % of confirmations. Home Assistant
+# passes an unchanged advertisement on only once, so an EID is in general
+# noted when it is first heard: the filter keeps the EIDs that appeared after
+# the confirmation, and the EID the tracker sent at that moment does not
+# count. The targets are read once, when the search starts.
+AUTO_SEARCH_ROTATION_JITTER_S: Final = 204
+AUTO_SEARCH_FULL_WAIT_S: Final = ROTATION_PERIOD + AUTO_SEARCH_ROTATION_JITTER_S
 
 
 def _key_prints(identities: Sequence[DeviceIdentity]) -> frozenset[bytes]:
@@ -351,6 +396,10 @@ RETRY_NOTHING_TO_REPAIR: Final = "nothing_to_repair"
 RETRY_SWITCHED_OFF: Final = "switched_off"
 RETRY_NOT_LOADED: Final = "not_loaded"
 
+# What ``async_cancel_request`` did besides the results above.
+CANCEL_STOPPED: Final = "stopped"
+CANCEL_NOTHING_RUNNING: Final = "nothing_running"
+
 
 class _Sighting(Protocol):
     """The part of ``ConfirmedSighting`` this module reads."""
@@ -366,8 +415,10 @@ class ClockSearchResolver(Protocol):
     def clock_search_identities(self) -> dict[str, list[DeviceIdentity]]:
         """Return the identities of the last refresh, per registry id."""
 
-    def clock_search_target_count(self, min_rssi: int | None = None) -> int:
-        """Return how many heard EIDs matched no device, at ``min_rssi`` or more."""
+    def clock_search_target_count(
+        self, min_rssi: int | None = None, heard_since: float | None = None
+    ) -> int:
+        """Return how many heard EIDs matched no device, by the search's filters."""
 
     @property
     def clock_search_running(self) -> bool:
@@ -383,6 +434,7 @@ class ClockSearchResolver(Protocol):
         ahead_days: int = ...,
         time_budget_seconds: float = ...,
         min_rssi: int | None = ...,
+        heard_since: float | None = ...,
     ) -> dict[str, Any]:
         """Search the beacon clock of one tracker."""
 
@@ -411,6 +463,9 @@ class SearchEvent:
         rate: Rotation windows per second the last search of the event
             measured, all key series together; the full search is estimated
             from it (``full_search_seconds``).
+        targets: Advertisements the last search without a match compared;
+            the finding names them, also when its issue is raised again
+            after a requested search ended without a result.
     """
 
     trigger: str
@@ -421,6 +476,7 @@ class SearchEvent:
     full: bool = False
     short_done: bool = False
     rate: float | None = None
+    targets: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return the stored form."""
@@ -433,6 +489,7 @@ class SearchEvent:
             "full": self.full,
             "short_done": self.short_done,
             "rate": self.rate,
+            "targets": self.targets,
         }
 
 
@@ -443,9 +500,9 @@ class DeviceRecord:
     Attributes:
         pair_date: Latest pairing date seen for the device, ``None`` if it
             never reported one. An earlier date reported later does not
-            replace it: the coordinator falls back to another date of the
-            device while its pairing date is missing for a moment, and a
-            date that went back and forth must not raise the event again.
+            replace it: the sources of a pairing date can disagree for a
+            moment, and a date that went back and forth must not raise the
+            event again. A fallback date is never remembered.
         event: The open or failed event, ``None`` if there is none.
     """
 
@@ -507,6 +564,7 @@ def _event_from_stored(raw: object) -> SearchEvent | None:
         full=raw.get("full") is True,
         short_done=raw.get("short_done") is True,
         rate=_positive_float(raw.get("rate")),
+        targets=_positive_int(raw.get("targets")),
     )
 
 
@@ -671,13 +729,18 @@ class BeaconClockAutoSearch:
                     )
                     stored = None
                 self._records = records_from_stored(stored)
-                for record in self._records.values():
+                for registry_id, record in self._records.items():
                     if record.event is not None and record.event.retry:
-                        # A requested full search does not outlast a reload
-                        # or restart: the request stands again, and a new
-                        # confirmation starts it (as after an unload).
-                        record.event.state = STATE_NOT_FOUND
-                        record.event.retry = False
+                        # A requested full search does not outlast this
+                        # instance, which stops with the last config entry
+                        # and on a restart: the request stands again, and a
+                        # new confirmation starts it. Unloading one entry of
+                        # several ends only a search that runs for one of its
+                        # devices (``entry_unloaded``); a request that waits
+                        # stays. Its issue comes back with
+                        # ``_show_missing_issues`` below, unless it is gone
+                        # for a reason that still holds.
+                        self._end_request(registry_id, record.event, create=False)
                 self._loaded = True
                 # Migration of stored ``silent`` events, see the block at the
                 # end of this module.
@@ -685,6 +748,9 @@ class BeaconClockAutoSearch:
                     await self._async_save()
         if self._stopped:
             return
+        self._show_missing_issues(
+            self._resolver.clock_search_identities(), int(time.time())
+        )
         if self._unsub is None:
             self._unsub = async_track_time_interval(
                 self.hass, self._handle_tick, timedelta(seconds=AUTO_SEARCH_TICK_S)
@@ -702,6 +768,17 @@ class BeaconClockAutoSearch:
         if self._unsub is not None:
             self._unsub()
             self._unsub = None
+        # Nothing waits or runs any more: a requested search's issue says
+        # again what it said before the request. The stored event keeps the
+        # request; the next instance turns it back as well (``async_start``).
+        for registry_id, record in self._records.items():
+            if record.event is not None and record.event.retry:
+                self._raise_issue(
+                    registry_id,
+                    full=record.event.full,
+                    targets=record.event.targets,
+                    event=record.event,
+                )
         task = self._search_task
         if task is not None and not task.done():
             # Cancelled here, awaited later (AGENTS.md 11.3): ``stop`` is
@@ -798,6 +875,8 @@ class BeaconClockAutoSearch:
         changed = self._prune_records(identities)
         changed |= self._note_identities(identities, now_s)
         changed |= self._settle_events(identities, now_s)
+        self._show_missing_issues(identities, now_s)
+        changed |= self._forget_switched_off_dates(identities)
         changed |= self._request_when_present(identities, now_s)
         changed |= self._end_search_of_unloaded_entry()
         if changed:
@@ -832,6 +911,11 @@ class BeaconClockAutoSearch:
             pair_date = _positive_int(getattr(identity, "pair_date", None))
             if pair_date is None:
                 # Missing for a moment is not a change (as for the anchor).
+                continue
+            if getattr(identity, "pair_date_is_fallback", False):
+                # The coordinator's anchor date in place of a missing pairing
+                # date (``DeviceIdentity.pair_date_is_fallback``): no date the
+                # device reported, so neither remembered nor an event.
                 continue
             if pair_date > now_s:
                 # Not remembered: once it is no longer in the future, the
@@ -942,8 +1026,7 @@ class BeaconClockAutoSearch:
             changed = True
             if reason == _REASON_RETRY_EXPIRED:
                 # The requested search could not run: as before the request.
-                event.state = STATE_NOT_FOUND
-                event.retry = False
+                self._end_request(registry_id, event)
                 _LOGGER.debug(
                     "Automatic clock search: request for device %s lapsed (%s)",
                     registry_id,
@@ -951,10 +1034,31 @@ class BeaconClockAutoSearch:
                 )
             else:
                 self._drop_event(registry_id, reason)
-                if reason == _REASON_SWITCHED_OFF:
-                    # Dates are remembered only while the option is on:
-                    # switched on again, a recent pairing counts as new.
-                    record.pair_date = None
+        return changed
+
+    def _forget_switched_off_dates(
+        self, identities: Mapping[str, Sequence[DeviceIdentity]]
+    ) -> bool:
+        """Forget the pairing date of every device whose entry has the option off.
+
+        Dates are remembered only while the option is on, so that switched on
+        again, a recent pairing counts as new. Judged apart from the event and
+        from what the refresh reports as the date: the event may be settled
+        already or dropped by the fix flow, and a refresh may carry no date or
+        a fallback one. Only a device listed by the refresh can be judged,
+        since its config entry is known through it.
+        """
+        changed = False
+        for registry_id, device_identities in identities.items():
+            record = self._records.get(registry_id)
+            if record is None or record.pair_date is None:
+                continue
+            if self._entry_enabled(
+                getattr(device_identities[0], "config_entry_id", None)
+            ):
+                continue
+            record.pair_date = None
+            changed = True
         return changed
 
     def _request_when_present(
@@ -1012,8 +1116,7 @@ class BeaconClockAutoSearch:
             return False
         task.cancel()
         if event.retry:
-            event.state = STATE_NOT_FOUND
-            event.retry = False
+            self._end_request(registry_id, event)
         _LOGGER.debug(
             "Automatic clock search for device %s cancelled: its config entry "
             "is not loaded",
@@ -1115,17 +1218,20 @@ class BeaconClockAutoSearch:
             ),
             key=lambda item: (item[1].created, item[0]),
         )
-        # Target counts per signal floor (``None`` for the short search),
-        # read once per look. An event without targets at its floor is passed
-        # over, so that a full search waiting for a near advertisement does
-        # not hold up a short one behind it.
-        counts: dict[int | None, int] = {}
+        # Target counts per filter (signal floor and time of the request;
+        # ``None`` for the short search), read once per look. An event
+        # without targets under its filter is passed over, so that a full
+        # search waiting for a near advertisement does not hold up a short
+        # one behind it.
+        counts: dict[tuple[int | None, int | None], int] = {}
         for registry_id, event in ready:
             full = event.retry
-            min_rssi = AUTO_SEARCH_NEAR_MIN_RSSI if full else None
-            if min_rssi not in counts:
-                counts[min_rssi] = self._resolver.clock_search_target_count(min_rssi)
-            targets = counts[min_rssi]
+            filters = (
+                (AUTO_SEARCH_NEAR_MIN_RSSI, event.created) if full else (None, None)
+            )
+            if filters not in counts:
+                counts[filters] = self._resolver.clock_search_target_count(*filters)
+            targets = counts[filters]
             if targets <= 0:
                 # Nothing (near enough) was heard that matched no device.
                 continue
@@ -1168,15 +1274,17 @@ class BeaconClockAutoSearch:
     def _event_ready(self, event: SearchEvent, now_s: int) -> bool:
         """Return whether a pending event may be searched now.
 
-        A requested full search is: the user asked for it after placing the
-        tracker next to a scanner. The short search runs once, after the
+        A requested full search is, ``AUTO_SEARCH_FULL_WAIT_S`` after the
+        request: the user asked for it after placing the tracker next to a
+        scanner, and by then the tracker has advertised under an EID of its
+        own. The short search runs once, after the
         grace period, wherever the device is: it costs
         ``AUTO_SEARCH_SHORT_BUDGET_S`` and a match is proof by the key, so it
         needs no presence. Presence decides only whether its failure raises
         a request (``_request_when_present``).
         """
         if event.retry:
-            return True
+            return now_s - event.created >= AUTO_SEARCH_FULL_WAIT_S
         if event.short_done:
             return False
         return now_s - event.created >= AUTO_SEARCH_GRACE_S
@@ -1301,6 +1409,9 @@ class BeaconClockAutoSearch:
                     else AUTO_SEARCH_SHORT_BUDGET_S
                 ),
                 min_rssi=AUTO_SEARCH_NEAR_MIN_RSSI if full else None,
+                heard_since=(
+                    searched.created if full and searched is not None else None
+                ),
             )
         except asyncio.CancelledError:
             # ``stop``, shutdown, or the end of the event the search was for
@@ -1458,10 +1569,12 @@ class BeaconClockAutoSearch:
         finding = full and (result == RESULT_NO_MATCH or event.full)
         event.state = STATE_NOT_FOUND
         event.retry = False
+        if result == RESULT_NO_MATCH or event.targets is None:
+            # The finding names what its own search compared; a search out
+            # of time after a finding keeps the finding's number.
+            event.targets = _positive_int(report.get("targets")) or 0
         event.full = finding
-        self._raise_issue(
-            registry_id, full=finding, targets=report.get("targets"), event=event
-        )
+        self._raise_issue(registry_id, full=finding, targets=event.targets, event=event)
         await self._async_save()
         _LOGGER.info(
             "Automatic beacon clock search found no clock for device %s "
@@ -1487,8 +1600,10 @@ class BeaconClockAutoSearch:
         Called by the fix flow of the repair issue, after the user placed the
         tracker next to a scanner. The event becomes pending again without a
         grace period and without the presence check; the full search starts
-        once an advertisement that matched no device is heard at
-        ``AUTO_SEARCH_NEAR_MIN_RSSI`` or stronger and no search runs.
+        ``AUTO_SEARCH_FULL_WAIT_S`` after the request at the earliest, once an
+        advertisement that matched no device was heard at
+        ``AUTO_SEARCH_NEAR_MIN_RSSI`` or stronger since the request and no
+        search runs.
 
         Args:
             registry_id: Home Assistant device registry id of the device.
@@ -1513,6 +1628,7 @@ class BeaconClockAutoSearch:
             getattr(device_identities[0], "config_entry_id", None)
         ):
             self._drop_event(registry_id, _REASON_SWITCHED_OFF)
+            self._forget_switched_off_dates({registry_id: device_identities})
             await self._async_save()
             return RETRY_SWITCHED_OFF
         if event.state == STATE_NOT_FOUND:
@@ -1520,6 +1636,11 @@ class BeaconClockAutoSearch:
             event.retry = True
             # ``AUTO_SEARCH_WAIT_LIMIT_S`` counts from the request.
             event.created = int(time.time() if now is None else now)
+            # A backoff of an earlier search does not hold up this one.
+            self._deferrals.pop(registry_id, None)
+            # The issue says that the search waits or runs, and its fix flow
+            # stops it (``async_cancel_request``).
+            self._raise_issue(registry_id, searching=True, event=event)
             await self._async_save()
             _LOGGER.debug(
                 "Automatic clock search: one more search requested for device %s",
@@ -1535,6 +1656,118 @@ class BeaconClockAutoSearch:
             return RETRY_NOTHING_TO_REPAIR
         return RETRY_REQUESTED
 
+    async def async_cancel_request(self, registry_id: str) -> str:
+        """Stop the full search the user requested for a device.
+
+        Called by the fix flow of the repair issue while the requested
+        search waits or runs. In this order: the event goes back to what it
+        was before the request (a request or a finding, with its issue
+        text), the running search is cancelled, and the state is saved.
+        Setting the resolver's stop flag alone would not do: its
+        ``cancelled`` report defers the event, and the search would start
+        again after the backoff. A stop that lands while the resolver applies
+        a match (``_async_apply_clock_match``, which awaits a refresh after
+        storing the anchor) keeps the anchor, and the issue says what it
+        said before the request until the regular lookup matches the
+        tracker under that anchor and closes it.
+
+        Returns:
+            ``CANCEL_STOPPED`` if the request was ended;
+            ``CANCEL_NOTHING_RUNNING`` if no requested search waits or runs
+            (any more), and nothing changed; ``RETRY_NOT_LOADED``,
+            ``RETRY_SWITCHED_OFF`` and ``RETRY_NOTHING_TO_REPAIR`` as for
+            :meth:`async_request_retry`.
+        """
+        if self._stopped or not self._loaded:
+            return RETRY_NOT_LOADED
+        event = self.event_for(registry_id)
+        if event is None:
+            return RETRY_NOTHING_TO_REPAIR
+        device_identities = self._resolver.clock_search_identities().get(registry_id)
+        if device_identities and not self._entry_enabled(
+            getattr(device_identities[0], "config_entry_id", None)
+        ):
+            # As the confirmation does: nothing would search, the event and
+            # its issue go, and the date is forgotten.
+            self._drop_event(registry_id, _REASON_SWITCHED_OFF)
+            self._forget_switched_off_dates({registry_id: device_identities})
+            await self._async_save()
+            return RETRY_SWITCHED_OFF
+        if not event.retry:
+            return CANCEL_NOTHING_RUNNING
+        self._end_request(registry_id, event)
+        self._deferrals.pop(registry_id, None)
+        self._cancel_search_of(registry_id)
+        await self._async_save()
+        if self._stopped:
+            # Released during the write, as when local Bluetooth resolution
+            # was switched off for the last account: the fix flow says so.
+            return RETRY_NOT_LOADED
+        _LOGGER.debug(
+            "Automatic clock search: requested search of device %s stopped",
+            registry_id,
+        )
+        return CANCEL_STOPPED
+
+    def _issue_open(self, registry_id: str) -> bool:
+        """Return whether the repair issue of a device exists, ignored or not."""
+        try:
+            issue = ir.async_get(self.hass).async_get_issue(
+                DOMAIN, beacon_clock_not_found_issue_id(registry_id)
+            )
+        except Exception:  # noqa: BLE001 - a registry that cannot say raises nothing
+            return True
+        return issue is not None
+
+    def _show_missing_issues(
+        self, identities: Mapping[str, Sequence[DeviceIdentity]], now_s: int
+    ) -> None:
+        """Raise the issue again of each request or finding that has none.
+
+        Switching local Bluetooth resolution off for every account deletes
+        the issues of the clock searches and keeps their events
+        (``delete_clock_issues``): nothing could search, and nothing could
+        close them. Once resolution is back, the issue of an event that
+        still stands shows again, with the text it had. Only for a device
+        the resolver lists, and only if no reason ends the event
+        (``_settle_reason``): those are dropped by the next look anyway.
+        """
+        for registry_id, record in self._records.items():
+            event = record.event
+            if event is None or not (event.retry or event.state == STATE_NOT_FOUND):
+                continue
+            if not identities.get(registry_id) or self._issue_open(registry_id):
+                continue
+            if self._settle_reason(registry_id, event, identities, now_s) is not None:
+                continue
+            self._raise_issue(
+                registry_id,
+                full=event.full,
+                targets=event.targets,
+                event=event,
+                searching=event.retry,
+            )
+
+    def _end_request(
+        self, registry_id: str, event: SearchEvent, *, create: bool = True
+    ) -> None:
+        """Turn a requested full search back into what it was before the request.
+
+        The event is a request or a finding again, and so is its issue text,
+        with the advertisements the finding compared. Used wherever a
+        request ends without a result: stopped by the user, lapsed, its
+        entry unloaded, a restart. With ``create`` false a missing issue
+        stays missing: at the start, after local Bluetooth resolution was
+        off, ``_show_missing_issues`` decides.
+        """
+        event.state = STATE_NOT_FOUND
+        event.retry = False
+        if not create and not self._issue_open(registry_id):
+            return
+        self._raise_issue(
+            registry_id, full=event.full, targets=event.targets, event=event
+        )
+
     def _raise_issue(
         self,
         registry_id: str,
@@ -1542,12 +1775,15 @@ class BeaconClockAutoSearch:
         full: bool = False,
         targets: object = None,
         event: SearchEvent | None = None,
+        searching: bool = False,
     ) -> None:
         """Create the repair issue of a device whose clock was not found.
 
         After the short search the issue is a request (place the tracker next
-        to a scanner, then confirm), after the full one a finding. Both use
-        the same issue id and fix flow. ``targets`` is the number of
+        to a scanner, then confirm), after the full one a finding, and while a
+        requested full search waits or runs (``searching``) a notice that it
+        can be stopped there. All use the same issue id and fix flow.
+        ``targets`` is the number of
         advertisements the search compared; the finding names it, so that a
         reader can tell one stray advertisement from many. Both name the
         hours a full search is expected to take on this machine
@@ -1567,7 +1803,9 @@ class BeaconClockAutoSearch:
                 # The lowest severity there is, for the request as well.
                 severity=ir.IssueSeverity.WARNING,
                 translation_key=(
-                    ISSUE_BEACON_CLOCK_NOT_FOUND_KEY
+                    ISSUE_BEACON_CLOCK_SEARCHING_KEY
+                    if searching
+                    else ISSUE_BEACON_CLOCK_NOT_FOUND_KEY
                     if full
                     else ISSUE_BEACON_CLOCK_NEAR_SCANNER_KEY
                 ),
@@ -1648,6 +1886,29 @@ class BeaconClockAutoSearch:
             )
 
 
+def delete_clock_issues(hass: HomeAssistant) -> None:
+    """Delete every repair issue of the clock searches, ignored ones too.
+
+    The stored events stay. Called when the last config entry is removed
+    (``async_remove_clock_search_data``) and at the end of every setup while
+    no counted entry has local Bluetooth resolution on: then no search runs
+    and nothing could close them. The automatic search raises them again
+    once resolution is back (``_show_missing_issues``).
+    """
+    prefix = f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_"
+    try:
+        issue_ids = [
+            issue_id
+            for domain, issue_id in list(ir.async_get(hass).issues)
+            if domain == DOMAIN and issue_id.startswith(prefix)
+        ]
+    except Exception as err:  # noqa: BLE001 - best effort
+        _LOGGER.debug("Clock search issues could not be listed: %s", type(err).__name__)
+        issue_ids = []
+    for issue_id in issue_ids:
+        ir.async_delete_issue(hass, DOMAIN, issue_id)
+
+
 async def async_remove_clock_search_data(hass: HomeAssistant) -> None:
     """Delete what the clock searches keep, once the last config entry is gone.
 
@@ -1657,18 +1918,7 @@ async def async_remove_clock_search_data(hass: HomeAssistant) -> None:
     entry of the domain remains, beside ``async_remove_clock_anchors``, which
     removes the anchors the searches stored.
     """
-    prefix = f"{ISSUE_BEACON_CLOCK_NOT_FOUND_KEY}_"
-    try:
-        issue_ids = [
-            issue_id
-            for domain, issue_id in list(ir.async_get(hass).issues)
-            if domain == DOMAIN and issue_id.startswith(prefix)
-        ]
-    except Exception as err:  # noqa: BLE001 - best effort during removal
-        _LOGGER.debug("Clock search issues could not be listed: %s", type(err).__name__)
-        issue_ids = []
-    for issue_id in issue_ids:
-        ir.async_delete_issue(hass, DOMAIN, issue_id)
+    delete_clock_issues(hass)
     store: Store[dict[str, Any]] = Store(
         hass, AUTO_SEARCH_STORAGE_VERSION, AUTO_SEARCH_STORAGE_KEY
     )
